@@ -5,6 +5,8 @@ import android.util.Log
 import dev.omalauncher.widgets.lang.sha256Hex
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
+import java.nio.file.AccessDeniedException
 
 enum class Policy {
     /** Launcher plumbing (shims, scripts): always rewritten to the current version. */
@@ -56,6 +58,7 @@ class ManagedFiles(
     /** Paths in the manifest are relative to this, so they survive a moved data dir. */
     private val base: File,
     private val manifest: File,
+    private val fixAccess: ((File) -> Boolean)? = null,
 ) {
     fun sync(desired: List<Managed>) {
         val recorded = load()
@@ -64,7 +67,14 @@ class ManagedFiles(
         for (m in desired) {
             val key = m.file.relativeTo(base).path
             val before = recorded[key]
-            val current = hash(m.file)
+            val currentResult = hashOrRetry(m.file)
+            if (currentResult.isFailure) {
+                Log.w("managed", "can't write ${m.file}", currentResult.exceptionOrNull())
+                failed = true
+                before?.let { next[key] = it }
+                continue
+            }
+            val current = currentResult.getOrNull()
             val write =
                 when (m.policy) {
                     Policy.Owned -> true
@@ -77,13 +87,19 @@ class ManagedFiles(
                 continue
             }
             try {
-                val bytes = m.content()
-                val sha = sha256Hex(bytes)
-                val readable = m.worldReadable || m.executable
-                if (current != sha) writeAtomically(m.file, bytes, m.executable, readable)
-                if (readable) ensureAccessible(m.file, base, m.executable)
-                next[key] = sha
+                next[key] = writeManaged(m, current)
             } catch (e: Exception) {
+                if (isAccessError(e) && fixAccess?.invoke(m.file) == true) {
+                    try {
+                        next[key] = writeManaged(m, hash(m.file))
+                        continue
+                    } catch (retry: Exception) {
+                        Log.w("managed", "can't write ${m.file}", retry)
+                        failed = true
+                        before?.let { next[key] = it }
+                        continue
+                    }
+                }
                 // Keeps the old record: the next sync tries again, and nothing counts as removed.
                 Log.w("managed", "can't write ${m.file}", e)
                 failed = true
@@ -97,6 +113,41 @@ class ManagedFiles(
         }
         if (next != recorded) save(next)
     }
+
+    private fun hashOrRetry(file: File): Result<String?> =
+        try {
+            Result.success(hash(file))
+        } catch (e: Exception) {
+            if (isAccessError(e) && fixAccess?.invoke(file) == true) {
+                runCatching { hash(file) }
+            } else {
+                Result.failure(e)
+            }
+        }
+
+    private fun writeManaged(
+        m: Managed,
+        current: String?,
+    ): String {
+        val bytes = m.content()
+        val sha = sha256Hex(bytes)
+        val readable = m.worldReadable || m.executable
+        if (current != sha) writeAtomically(m.file, bytes, m.executable, readable)
+        if (readable) ensureAccessible(m.file, base, m.executable)
+        return sha
+    }
+
+    private fun isAccessError(e: Throwable): Boolean =
+        generateSequence(e) { it.cause }.any { cause ->
+            cause is AccessDeniedException ||
+                (
+                    cause is IOException &&
+                        (
+                            cause.message?.contains("EACCES") == true ||
+                                cause.message?.contains("Permission denied", ignoreCase = true) == true
+                        )
+                )
+        }
 
     fun forgetAll() = manifest.delete()
 

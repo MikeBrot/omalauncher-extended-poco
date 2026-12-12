@@ -3,9 +3,12 @@ package dev.omalauncher.linux
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermission
 import java.util.concurrent.TimeUnit
 import kotlin.io.path.createTempDirectory
 
@@ -52,7 +55,7 @@ class KernelSuTest {
 
     @Test
     fun shellScriptsPassSyntaxAndAndroidSuCliChecks() {
-        for (rel in listOf("src/main/assets/enter_chroot.sh", "src/main/assets/android-su.sh")) {
+        for (rel in listOf("src/main/assets/enter_chroot.sh", "src/main/assets/android-su.sh", "src/main/assets/user/oma-term")) {
             val script = File(rel)
             assertTrue("missing $rel", script.isFile)
             val check = ProcessBuilder("/bin/sh", "-n", script.absolutePath).redirectErrorStream(true).start()
@@ -64,6 +67,11 @@ class KernelSuTest {
         assertTrue(enterChroot.contains("ensure_wayland_sepolicy"))
         assertTrue(enterChroot.contains("allow untrusted_app tmpfs file"))
         assertTrue(enterChroot.contains(".local/share/pki"))
+        assertTrue(enterChroot.contains("ensure_root_home_perms"))
+        assertTrue(enterChroot.contains("chown \"\$owner_uid:\$owner_uid\" \"\$ROOTFS/root\""))
+
+        val omaTerm = File("src/main/assets/user/oma-term").readText()
+        assertTrue(omaTerm.contains("chown \"\$owner_uid:\$owner_uid\" /root"))
 
         val androidSu = File("src/main/assets/android-su.sh")
         assertTrue(androidSu.readText().contains("FIX_NULL_FDS"))
@@ -182,5 +190,111 @@ class KernelSuTest {
 
         val grantScript = KernelSu.pmInstallScript("/tmp/app.apk", "/data/local/tmp/out.apk", grantPermissions = true)
         assertTrue(grantScript.contains("pm install -r -g '/data/local/tmp/out.apk'"))
+    }
+
+    @Test
+    fun fixAppAccessScriptKeepsRootHome0700AndProtectsSymlinksAndShellMetachars() {
+        val sandbox = createTempDirectory("fix-app-access").toFile()
+        try {
+            val workDir = File(sandbox, "work").apply { mkdirs() }
+            val rootfs = File(sandbox, "arch").apply { mkdirs() }
+            val rootHome = File(rootfs, "root").apply { mkdirs() }
+            val miseDir = File(rootHome, ".config/mise").apply { mkdirs() }
+            val configFile = File(miseDir, "config.toml").apply { writeText("[tools]\n") }
+            val metaFile = File(rootHome, ".config/a'b \$(touch pwned) c").apply { writeText("ok\n") }
+            val outsideDir = File(sandbox, "outside").apply { mkdirs() }
+            val outsideFile = File(outsideDir, "secret").apply { writeText("stay-locked\n") }
+            val outsideLink = File(miseDir, "outside-link")
+            Files.createSymbolicLink(outsideLink.toPath(), outsideFile.toPath())
+
+            val readOnly = setOf(PosixFilePermission.OWNER_READ)
+            val broadDir =
+                setOf(
+                    PosixFilePermission.OWNER_READ,
+                    PosixFilePermission.OWNER_WRITE,
+                    PosixFilePermission.OWNER_EXECUTE,
+                    PosixFilePermission.GROUP_READ,
+                    PosixFilePermission.GROUP_EXECUTE,
+                    PosixFilePermission.OTHERS_READ,
+                    PosixFilePermission.OTHERS_EXECUTE,
+                )
+            Files.setPosixFilePermissions(rootHome.toPath(), broadDir)
+            Files.setPosixFilePermissions(configFile.toPath(), readOnly)
+            Files.setPosixFilePermissions(metaFile.toPath(), readOnly)
+            Files.setPosixFilePermissions(outsideFile.toPath(), readOnly)
+
+            val idProc = ProcessBuilder("id", "-u").redirectErrorStream(true).start()
+            assertTrue(idProc.waitFor(5, TimeUnit.SECONDS))
+            val uid = idProc.inputStream.bufferedReader().readText().trim().toIntOrNull()?.takeIf { it > 0 } ?: 10001
+
+            val script =
+                KernelSu.fixAppAccessScript(
+                    uid = uid,
+                    rootfsPath = rootfs.absolutePath,
+                    rootHomePath = rootHome.absolutePath,
+                    contextRefPath = "",
+                    paths =
+                        listOf(
+                            configFile.absolutePath,
+                            metaFile.absolutePath,
+                            outsideLink.absolutePath,
+                            outsideFile.absolutePath,
+                            "${rootfs.absolutePath}/root/../${outsideDir.name}/${outsideFile.name}",
+                        ),
+                )
+
+            val syntax = ProcessBuilder("/bin/sh", "-n", "-c", script).redirectErrorStream(true).start()
+            assertTrue(syntax.waitFor(10, TimeUnit.SECONDS))
+            assertEquals(syntax.inputStream.bufferedReader().readText(), 0, syntax.exitValue())
+
+            val exec =
+                ProcessBuilder("/bin/sh", "-c", script)
+                    .directory(workDir)
+                    .redirectErrorStream(true)
+                    .start()
+            assertTrue(exec.waitFor(10, TimeUnit.SECONDS))
+            assertEquals(exec.inputStream.bufferedReader().readText(), 0, exec.exitValue())
+
+            assertEquals(
+                setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE, PosixFilePermission.OWNER_EXECUTE),
+                Files.getPosixFilePermissions(rootHome.toPath()),
+            )
+            assertEquals(
+                setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+                Files.getPosixFilePermissions(configFile.toPath()),
+            )
+            assertEquals(
+                setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+                Files.getPosixFilePermissions(metaFile.toPath()),
+            )
+            assertEquals(readOnly, Files.getPosixFilePermissions(outsideFile.toPath()))
+            assertFalse(File(workDir, "pwned").exists())
+            assertFalse(File(rootfs, "pwned").exists())
+        } finally {
+            sandbox.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun normalizeUnderRootfsConfinesPathsAndRejectsTraversal() {
+        val rootAbs = "/data/user/0/dev.omalauncher/files/arch"
+        val rootCanon = "/data/data/dev.omalauncher/files/arch"
+
+        assertEquals(
+            "$rootCanon/root/.config/mise/config.toml",
+            Proot.normalizeUnderRootfs(File("$rootAbs/root/.config/mise/config.toml"), rootAbs, rootCanon),
+        )
+        assertEquals(
+            "$rootCanon/etc/pacman.conf",
+            Proot.normalizeUnderRootfs(File("$rootCanon/etc/pacman.conf"), rootAbs, rootCanon),
+        )
+        assertEquals(
+            "$rootCanon/root/.config/mise/config.toml",
+            Proot.normalizeUnderRootfs(File("$rootAbs/./root/./.config/mise/config.toml"), rootAbs, rootCanon),
+        )
+        assertNull(Proot.normalizeUnderRootfs(File("$rootAbs/root/../../etc/passwd"), rootAbs, rootCanon))
+        assertNull(Proot.normalizeUnderRootfs(File(rootAbs), rootAbs, rootCanon))
+        assertNull(Proot.normalizeUnderRootfs(File("/etc/passwd"), rootAbs, rootCanon))
+        assertNull(Proot.normalizeUnderRootfs(File("${rootAbs}2/root/file"), rootAbs, rootCanon))
     }
 }

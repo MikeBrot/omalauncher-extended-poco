@@ -206,6 +206,7 @@ class Runtime(
                 themes::managed,
                 widgets::guestManaged,
             ),
+            fixAccess = { file -> proot.ensureHostAccess(file) },
         )
     val bootstrap = Bootstrap(context, proot, agents, pacman, provisioner)
 

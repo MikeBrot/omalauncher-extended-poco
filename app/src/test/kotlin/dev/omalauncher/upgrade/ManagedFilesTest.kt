@@ -7,6 +7,8 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.FileNotFoundException
+import java.nio.file.AccessDeniedException
 import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermission
 
@@ -126,5 +128,39 @@ class ManagedFilesTest {
         files.sync(listOf(seeded("a.conf", "v2")))
         assertEquals("v2", read("a.conf"))
         assertFalse(File(base, "b.conf").exists())
+    }
+
+    @Test fun retriesOnceViaFixAccessOnAccessDenied() {
+        val fixed = mutableListOf<File>()
+        val targetA = File(base, "root/.config/mise/config.toml")
+        val targetB = File(base, "etc/pacman.conf")
+        val targetC = File(base, "etc/broken.conf")
+        var attemptA = 0
+        var attemptB = 0
+        val retried = ManagedFiles(base, File(base, "managed-retry.json")) { file ->
+            fixed.add(file)
+            true
+        }
+        retried.sync(
+            listOf(
+                Managed.text(targetA, Policy.Owned) {
+                    attemptA++
+                    if (attemptA == 1) throw AccessDeniedException(targetA.path)
+                    "fixed-a"
+                },
+                Managed.text(targetB, Policy.Owned) {
+                    attemptB++
+                    if (attemptB == 1) throw FileNotFoundException("${targetB.path}: open failed: EACCES (Permission denied)")
+                    "fixed-b"
+                },
+                Managed.text(targetC, Policy.Owned) {
+                    error("unrelated failure")
+                },
+            ),
+        )
+        assertEquals(listOf(targetA, targetB), fixed)
+        assertEquals("fixed-a", targetA.readText())
+        assertEquals("fixed-b", targetB.readText())
+        assertFalse(targetC.exists())
     }
 }

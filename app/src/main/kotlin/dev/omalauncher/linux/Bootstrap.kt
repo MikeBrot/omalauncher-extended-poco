@@ -512,16 +512,21 @@ class Bootstrap(
 
     private fun configure() {
         val root = proot.rootfs
-        File(root, "etc/resolv.conf").apply {
+        val resolv = File(root, "etc/resolv.conf")
+        val hosts = File(root, "etc/hosts")
+        val locale = File(root, "etc/locale.conf")
+        val mirrors = File(root, Mirrors.PATH)
+        val conf = File(root, "etc/pacman.conf")
+        if (proot.ksuChroot) proot.ensureHostAccess(resolv, hosts, locale, mirrors, conf)
+        resolv.apply {
             delete()
             writeText(LinuxDns.resolvConf(emptyList(), null))
         }
-        File(root, "etc/hosts").writeText("127.0.0.1 localhost\n::1 localhost\n")
-        File(root, "etc/locale.conf").writeText("LANG=C.UTF-8\n")
-        File(root, Mirrors.PATH).writeText(Mirrors.mirrorlist(Mirrors.ordered(Mirrors.country(context))))
+        hosts.writeText("127.0.0.1 localhost\n::1 localhost\n")
+        locale.writeText("LANG=C.UTF-8\n")
+        mirrors.writeText(Mirrors.mirrorlist(Mirrors.ordered(Mirrors.country(context))))
         // pacman drops privileges and uses Landlock for downloads; neither works under proot.
         // Its low-speed timeout aborts big packages on slow phone connections, every retry.
-        val conf = File(root, "etc/pacman.conf")
         conf.writeText(
             conf
                 .readText()
@@ -536,11 +541,13 @@ class Bootstrap(
      */
     private fun writeMachineId() {
         val file = File(proot.rootfs, "etc/machine-id")
+        if (proot.ksuChroot) proot.ensureHostAccess(file)
         if (runCatching { file.readText() }.getOrDefault("").isBlank()) file.writeText(java.util.UUID.randomUUID().toString().replace("-", "") + "\n")
     }
 
     private fun dropOpenCodeNpmOptions() {
         val config = File(proot.home, MISE_GLOBAL_CONFIG)
+        if (proot.ksuChroot) proot.ensureHostAccess(config)
         if (!config.isFile || Files.isSymbolicLink(config.toPath())) return
         val text = config.readText()
         val fixed = withoutOpenCodeNpmOptions(text)
@@ -562,6 +569,7 @@ class Bootstrap(
      */
     private fun installCliamp() {
         val target = File(proot.rootfs, "usr/local/bin/cliamp")
+        if (proot.ksuChroot) proot.ensureHostAccess(target)
         val tmp = File(target.parentFile, ".cliamp.download")
         val digest = MessageDigest.getInstance("SHA-256")
         val conn = openHttp(CLIAMP_URL, connectTimeout = 10_000, readTimeout = 20_000)

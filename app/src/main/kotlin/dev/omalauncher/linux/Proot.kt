@@ -165,6 +165,9 @@ class Proot(
             clearContents(runtimeDir)
             runtimeDir.mkdirs()
         }
+        if (useKsu && rootfs.isDirectory) {
+            ensureHostAccess(home, File(home, ".config"), File(home, MISE_GLOBAL_CONFIG))
+        }
         // proot skips a bind whose host directory is missing, and the guest would then write into the rootfs.
         // The empty mount points make the bound directories show up in listings of their parents.
         if (rootfs.isDirectory) migrateSharedConfig(rootfs)
@@ -306,6 +309,17 @@ class Proot(
                     script,
                 ).joinToString(" ", transform = ::shellQuote)
         return KernelSu.suCommand(inner, mountMaster = true)
+    }
+
+    fun ensureHostAccess(vararg targets: File): Boolean {
+        if (!ksuChroot || !KernelSu.available()) return false
+        val uid = Process.myUid()
+        if (uid <= 0 || !rootfs.isDirectory) return false
+        val rootAbs = rootfs.absolutePath.trimEnd('/')
+        val rootCanon = runCatching { rootfs.canonicalPath }.getOrDefault(rootAbs).trimEnd('/')
+        val normalized = targets.mapNotNull { normalizeUnderRootfs(it, rootAbs, rootCanon) }
+        if (normalized.isEmpty()) return false
+        return KernelSu.fixAppAccess(uid, rootCanon, "$rootCanon/root", filesDir.absolutePath, normalized)
     }
 
     internal fun ksuUnmountAll() {
@@ -492,6 +506,26 @@ class Proot(
         private const val FAST_LANE = "/usr/local/lib/libfastpath.so"
 
         private const val GUEST_CJK_FONT = "/usr/share/fonts/android/NotoSansCJK-Regular.ttc"
+
+        internal fun normalizeUnderRootfs(
+            file: File,
+            rootAbs: String,
+            rootCanon: String,
+        ): String? {
+            val cleanAbs = rootAbs.trimEnd('/')
+            val cleanCanon = rootCanon.trimEnd('/')
+            if (cleanCanon.isEmpty()) return null
+            val path = file.absolutePath
+            val rel =
+                when {
+                    cleanAbs.isNotEmpty() && path.startsWith("$cleanAbs/") -> path.removePrefix("$cleanAbs/")
+                    path.startsWith("$cleanCanon/") -> path.removePrefix("$cleanCanon/")
+                    else -> return null
+                }
+            val parts = rel.split('/').filter { it.isNotEmpty() && it != "." }
+            if (parts.isEmpty() || parts.any { it == ".." }) return null
+            return "$cleanCanon/${parts.joinToString("/")}"
+        }
 
         internal fun migrateSharedConfig(rootfs: File) {
             val shared = File(rootfs, SHARED_CONFIG.removePrefix("/")).apply { mkdirs() }

@@ -285,6 +285,35 @@ ensure_chrome_sandbox() {
   done
 }
 
+ensure_root_home_perms() {
+  [ -d "$ROOTFS/root" ] && [ ! -L "$ROOTFS/root" ] || return 0
+  owner_uid=0
+  case "${APP_GID:-}" in
+    '' | *[!0-9]*) ;;
+    *) [ "$APP_GID" -gt 0 ] && owner_uid="$APP_GID" ;;
+  esac
+  app_ctx=$(stat -c %C "$RUNTIME_DIR" 2>/dev/null || stat -c %C "$TMP_DIR" 2>/dev/null || true)
+  case "$app_ctx" in
+    u:object_r:app_data_file:s0:c*) ;;
+    *) app_ctx="" ;;
+  esac
+  if [ "$owner_uid" -gt 0 ]; then
+    chown "$owner_uid:$owner_uid" "$ROOTFS/root" 2>/dev/null || true
+    for rdir in "$ROOTFS/root/.config" "$ROOTFS/root/.config/mise"; do
+      if [ -d "$rdir" ] && [ ! -L "$rdir" ]; then
+        chown "$owner_uid:$owner_uid" "$rdir" 2>/dev/null || true
+        [ -n "$app_ctx" ] && chcon -h "$app_ctx" "$rdir" 2>/dev/null || true
+      fi
+    done
+    if [ -f "$ROOTFS/root/.config/mise/config.toml" ] && [ ! -L "$ROOTFS/root/.config/mise/config.toml" ]; then
+      chown "$owner_uid:$owner_uid" "$ROOTFS/root/.config/mise/config.toml" 2>/dev/null || true
+      [ -n "$app_ctx" ] && chcon -h "$app_ctx" "$ROOTFS/root/.config/mise/config.toml" 2>/dev/null || true
+    fi
+  fi
+  chmod 700 "$ROOTFS/root" 2>/dev/null || true
+  [ -n "$app_ctx" ] && chcon -h "$app_ctx" "$ROOTFS/root" 2>/dev/null || true
+}
+
 ensure_shared_config() {
   SHARED_DIR="$ROOTFS/var/lib/omalauncher/config"
   mkdir -p "$SHARED_DIR" "$ROOTFS/root/.config" "$ROOTFS/home/alarm/.config" 2>/dev/null || true
@@ -328,7 +357,7 @@ ensure_shared_config() {
     ln -sfn ../../../var/lib/omalauncher/config "$ROOTFS/home/alarm/.config/omalauncher" 2>/dev/null || true
     chown -h 961:961 "$ROOTFS/home/alarm/.config/omalauncher" 2>/dev/null || true
   fi
-  chmod 700 "$ROOTFS/root" 2>/dev/null || true
+  ensure_root_home_perms
   chown 961:961 "$ROOTFS/home/alarm" "$ROOTFS/home/alarm/.config" 2>/dev/null || true
 }
 
@@ -815,9 +844,9 @@ if [ "${OMALAUNCHER_RUN_AS_ALARM:-0}" = "1" ]; then
       done
     ' _ "$ALARM_UID" 2>/dev/null || true
   fi
-  if [ ! -e "$ROOTFS/dev/.omalauncher-uid-fixed-v6" ]; then
+  if [ ! -e "$ROOTFS/dev/.omalauncher-uid-fixed-v7" ]; then
     ensure_chrome_sandbox
-    chmod 700 "$ROOTFS/root" 2>/dev/null || true
+    ensure_root_home_perms
     for d in "$ROOTFS/home/alarm" "$ROOTFS/home/alarm/.config" "$ROOTFS/home/alarm/.local" "$ROOTFS/home/alarm/.local/share" "$ROOTFS/home/alarm/.local/share/pki" "$ROOTFS/home/alarm/.cache" "$ROOTFS/home/alarm/Downloads"; do
       [ -e "$d" ] && find "$d" -user 0 -exec chown -h "$ALARM_UID:$ALARM_GID" {} + 2>/dev/null || true
     done
@@ -841,7 +870,7 @@ if [ "${OMALAUNCHER_RUN_AS_ALARM:-0}" = "1" ]; then
         done
       ' _ "$ALARM_UID" "$ALARM_GID" "$APP_GID" 2>/dev/null || true
     fi
-    : >"$ROOTFS/dev/.omalauncher-uid-fixed-v6" 2>/dev/null || true
+    : >"$ROOTFS/dev/.omalauncher-uid-fixed-v7" 2>/dev/null || true
   fi
 fi
 

@@ -223,6 +223,102 @@ object KernelSu {
         return exec(pmInstallScript(hostApk.absolutePath, tmp, grantPermissions), timeoutSeconds = 120)
     }
 
+    internal fun fixAppAccessScript(
+        uid: Int,
+        rootfsPath: String,
+        rootHomePath: String,
+        contextRefPath: String,
+        paths: List<String>,
+    ): String {
+        val body =
+            """
+            set -f
+            uid=${'$'}{1:-}
+            root=${'$'}{2:-}
+            home=${'$'}{3:-}
+            ref=${'$'}{4:-}
+            case "${'$'}uid" in
+              '' | *[!0-9]*) exit 2 ;;
+            esac
+            [ "${'$'}uid" -gt 0 ] || exit 2
+            root=${'$'}{root%/}
+            [ -n "${'$'}root" ] || exit 2
+            home=${'$'}{home%/}
+            shift 4 || exit 2
+            ctx=""
+            if [ -n "${'$'}ref" ]; then
+              ctx=${'$'}(stat -c %C "${'$'}ref" 2>/dev/null || true)
+              case "${'$'}ctx" in
+                u:object_r:app_data_file:s0:c*) ;;
+                *) ctx="" ;;
+              esac
+            fi
+            if [ -n "${'$'}home" ] && [ -d "${'$'}home" ] && [ ! -L "${'$'}home" ]; then
+              chown "${'$'}uid:${'$'}uid" "${'$'}home" 2>/dev/null || true
+              chmod 700 "${'$'}home" 2>/dev/null || true
+              [ -n "${'$'}ctx" ] && chcon -h "${'$'}ctx" "${'$'}home" 2>/dev/null || true
+            fi
+            for p in "${'$'}@"; do
+              case "${'$'}p" in
+                "${'$'}root"/*) ;;
+                *) continue ;;
+              esac
+              case "/${'$'}p/" in
+                */../* | */./*) continue ;;
+              esac
+              rel=${'$'}{p#"${'$'}root"/}
+              [ -n "${'$'}rel" ] || continue
+              cur=${'$'}root
+              old_ifs=${'$'}IFS
+              IFS=/
+              set -- ${'$'}rel
+              IFS=${'$'}old_ifs
+              for seg in "${'$'}@"; do
+                [ -n "${'$'}seg" ] || continue
+                cur="${'$'}cur/${'$'}seg"
+                [ -e "${'$'}cur" ] || [ -L "${'$'}cur" ] || break
+                [ -L "${'$'}cur" ] && break
+                if [ "${'$'}cur" = "${'$'}home" ]; then
+                  chown "${'$'}uid:${'$'}uid" "${'$'}cur" 2>/dev/null || true
+                  chmod 700 "${'$'}cur" 2>/dev/null || true
+                  [ -n "${'$'}ctx" ] && chcon -h "${'$'}ctx" "${'$'}cur" 2>/dev/null || true
+                elif [ -d "${'$'}cur" ]; then
+                  chown "${'$'}uid:${'$'}uid" "${'$'}cur" 2>/dev/null || true
+                  chmod u+rwx "${'$'}cur" 2>/dev/null || true
+                  [ -n "${'$'}ctx" ] && chcon -h "${'$'}ctx" "${'$'}cur" 2>/dev/null || true
+                elif [ -f "${'$'}cur" ]; then
+                  chown "${'$'}uid:${'$'}uid" "${'$'}cur" 2>/dev/null || true
+                  chmod u+rw "${'$'}cur" 2>/dev/null || true
+                  [ -n "${'$'}ctx" ] && chcon -h "${'$'}ctx" "${'$'}cur" 2>/dev/null || true
+                fi
+              done
+            done
+            true
+            """.trimIndent()
+        val args =
+            listOf(
+                uid.toString(),
+                rootfsPath.trimEnd('/'),
+                rootHomePath.trimEnd('/'),
+                contextRefPath,
+            ) + paths
+        return "sh -c ${shellQuote(body)} _ ${args.joinToString(" ", transform = ::shellQuote)}"
+    }
+
+    fun fixAppAccess(
+        uid: Int,
+        rootfsPath: String,
+        rootHomePath: String,
+        contextRefPath: String,
+        paths: List<String>,
+    ): Boolean {
+        if (uid <= 0 || paths.isEmpty() || !available()) return false
+        return exec(
+            fixAppAccessScript(uid, rootfsPath, rootHomePath, contextRefPath, paths),
+            timeoutSeconds = 10,
+        ).ok
+    }
+
     fun pmUninstall(packageName: String): RootResult {
         if (!available()) return RootResult(1, "KernelSU root not granted")
         if (!VALID_PKG.matches(packageName)) return RootResult(2, "invalid package name: $packageName")
