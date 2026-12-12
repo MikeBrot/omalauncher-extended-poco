@@ -4,6 +4,15 @@ The most important changes in each release. The Play Store notes for a release
 are in `fastlane/metadata/android/en-US/changelogs/<versionCode>.txt`.
 Dates are when the build was uploaded to Play.
 
+## 1.20.0-ext.2 (versionCode 74) – 2026-12-12
+
+- **KernelSU `/root` ownership & `mise` setup `EACCES` fix (`enter_chroot.sh`, `oma-term`, `KernelSu.kt`, `Proot.kt`, `Bootstrap.kt`, `ManagedFiles.kt`):**
+  - Kept `/root` strictly `0700` owned by `$APP_UID:$APP_GID` (with app SELinux MCS context) across `enter_chroot.sh` (`ensure_root_home_perms`, `.omalauncher-uid-fixed-v7`) and `oma-term` so both Android and Linux `root` retain access while `alarm` (`UID 961`) stays blocked.
+  - Added symlink-safe, rootfs-confined `KernelSu.fixAppAccess()` / `Proot.ensureHostAccess()` normalization in `Proot.prepare()` and `Bootstrap` (`configure`, `writeMachineId`, `dropOpenCodeNpmOptions`, `installCliamp`) so `root:root` `0600` files written by guest `root` (such as `mise set -g` rewriting `/root/.config/mise/config.toml`) no longer cause `EACCES` during setup or updates.
+  - Added retry-once `EACCES` recovery in `ManagedFiles` / `Provisioner` wired to `Proot.ensureHostAccess()`.
+- **CI workflow cleanup (`.github/workflows/release.yml`):**
+  - Excluded `-ext` tags (`!v*-ext*`) and gated upstream `release.yml` to `SimonSchubert/omalauncher` so fork release tags stay green without failing on missing Play changelog files.
+
 ## 1.20.0-ext.1 (versionCode 73) – 2026-12-12
 
 - **Upstream sync (`1.20.0`, 40 commits from `SimonSchubert/omalauncher:main`):**
