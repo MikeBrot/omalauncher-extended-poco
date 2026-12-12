@@ -4,7 +4,7 @@ name: release
 # The Play Store AAB is still built and uploaded locally with fastlane.
 on:
   push:
-    tags: ['v*']
+    tags: ['v*', '!v*-ext*']
 
 permissions:
   contents: write
@@ -13,6 +13,7 @@ permissions:
 
 jobs:
   apk:
+    if: github.repository == 'SimonSchubert/omalauncher'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
