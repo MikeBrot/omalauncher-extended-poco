@@ -1189,7 +1189,8 @@ class WidgetEngine(
 
             ## Files and apps
 
-            /sdcard is the phone's own storage (full Android storage under KernelSU chroot; under proot it shows only files
+            /sdcard is the phone's own storage (under KernelSU chroot, `linux.storage-mode` defaults to `"shared"` which
+            exposes `/sdcard/Omalauncher`, or `"ro"` / `"rw"` / `"off"` in style.toml; under proot it shows only files
             Linux put there itself): save files for the user's other apps in /sdcard/Download or /sdcard/Documents (pictures
             in /sdcard/Pictures). The user's other files are in the phone folders they let Linux reach, which have no path:
             `omalauncher folders` lists them, `omalauncher ls`, `get` and `put` list and copy files in and out, and

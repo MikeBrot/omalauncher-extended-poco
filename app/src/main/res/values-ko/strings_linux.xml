@@ -291,4 +291,8 @@
     <string name="linux_host_bridge_open">호스트 브리지: 열림</string>
     <string name="host_bridge_confirm_title">linux 호스트 작업을 허용할까요?</string>
     <string name="host_bridge_confirm_allow">허용</string>
+    <string name="linux_storage_shared">저장소: 공유</string>
+    <string name="linux_storage_ro">저장소: 읽기 전용</string>
+    <string name="linux_storage_rw">저장소: 읽기/쓰기</string>
+    <string name="linux_storage_off">저장소: 사용 안 함</string>
 </resources>

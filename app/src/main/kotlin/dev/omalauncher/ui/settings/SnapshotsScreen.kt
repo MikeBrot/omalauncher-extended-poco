@@ -98,7 +98,7 @@ fun SnapshotsScreen(
                     )
                     if (!busy) {
                         BracketAction(stringResource(R.string.snapshots_take), Palette.accent, Modifier.takesPassedKeys().passesKeys()) {
-                            snapshots.takeNow()
+                            runtime.takeSnapshot()
                         }
                     }
                 }

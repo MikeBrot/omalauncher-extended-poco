@@ -237,4 +237,8 @@
     <string name="linux_host_bridge_open">jembatan host: terbuka</string>
     <string name="host_bridge_confirm_title">izinkan tindakan linux di host?</string>
     <string name="host_bridge_confirm_allow">izinkan</string>
+    <string name="linux_storage_shared">penyimpanan: berbagi</string>
+    <string name="linux_storage_ro">penyimpanan: baca saja</string>
+    <string name="linux_storage_rw">penyimpanan: baca/tulis</string>
+    <string name="linux_storage_off">penyimpanan: mati</string>
 </resources>

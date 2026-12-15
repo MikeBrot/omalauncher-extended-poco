@@ -251,4 +251,8 @@
     <string name="linux_host_bridge_open">cầu nối máy chủ: mở</string>
     <string name="host_bridge_confirm_title">cho phép thao tác máy chủ từ linux?</string>
     <string name="host_bridge_confirm_allow">cho phép</string>
+    <string name="linux_storage_shared">bộ nhớ: dùng chung</string>
+    <string name="linux_storage_ro">bộ nhớ: chỉ đọc</string>
+    <string name="linux_storage_rw">bộ nhớ: đọc/ghi</string>
+    <string name="linux_storage_off">bộ nhớ: tắt</string>
 </resources>

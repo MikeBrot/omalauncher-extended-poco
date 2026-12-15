@@ -432,17 +432,23 @@ class PhoneBridge(
         }
         proot.ensureChrootScript()
         val suId = runCatching { KernelSu.exec("id", timeoutSeconds = 5) }.getOrNull()
+        val rootCanon = runCatching { proot.rootfs.canonicalPath }.getOrDefault(proot.rootfs.absolutePath).trimEnd('/')
+        val rootAbs = proot.rootfs.absolutePath.trimEnd('/')
         val mm =
             runCatching {
+                val r1 = shellQuote(rootCanon)
+                val r2 = shellQuote(rootAbs)
                 KernelSu.exec(
-                    "id; command -v chroot realpath mount grep sort; ls -ld /storage/emulated/0 /mnt/user/0/emulated/0 /data/media/0 2>&1",
+                    "id; command -v chroot realpath mount grep sort unshare nsenter; " +
+                        "cnt=0; while read -r _i _p _d _rt m _rs; do case \"\$m\" in $r1|$r1/*|$r2|$r2/*) cnt=\$((cnt+1));; esac; done </proc/self/mountinfo; " +
+                        "echo init_mounts=\$cnt; ls -ld /storage/emulated/0 /mnt/user/0/emulated/0 /data/media/0 2>&1",
                     timeoutSeconds = 5,
                     mountMaster = true,
                 )
             }.getOrNull()
         val chrootTest =
             runCatching {
-                val cmd = proot.ksuCommand("id; uname -r; echo PULSE_SERVER=\$PULSE_SERVER; ls -ld /dev/null /dev/ptmx /dev/pts /tmp /run/user/0 /sdcard 2>&1; dd if=/dev/urandom bs=4 count=1 2>/dev/null | wc -c")
+                val cmd = proot.ksuCommand("id; uname -r; echo PULSE_SERVER=\$PULSE_SERVER; mnt_self=\$(readlink /proc/self/ns/mnt 2>/dev/null); mnt_init=\$(readlink /proc/1/ns/mnt 2>/dev/null); echo mnt_self=\$mnt_self mnt_init=\$mnt_init storage=\$(cat /dev/.omalauncher-storage-mode 2>/dev/null || echo none); ls -ld /dev/null /dev/ptmx /dev/pts /tmp /run/user/0 /sdcard 2>&1; dd if=/dev/urandom bs=4 count=1 2>/dev/null | wc -c")
                 val proc =
                     ProcessBuilder(cmd).apply {
                         environment().apply {
@@ -479,6 +485,14 @@ class PhoneBridge(
             }.getOrElse { RootResult(-1, it.toString()) }
         if (!proot.ksuActive) proot.ksuUnmountAll()
         val chrootLog = runCatching { File(proot.chrootStateDir, "chroot-err.log").takeIf { it.isFile }?.readText()?.takeLast(4000) }.getOrNull().orEmpty()
+        val nsHolder = runCatching { File(proot.chrootStateDir, "ns-holder.info").takeIf { it.isFile }?.readText()?.trim() }.getOrNull().orEmpty()
+        val initMountCount =
+            Regex("""init_mounts=(\d+)""")
+                .find(mm?.output.orEmpty())
+                ?.groupValues
+                ?.getOrNull(1)
+                ?.toIntOrNull()
+                ?: -1
         val launchErr = runCatching { File(proot.tmpDir, "last-launch-err.log").takeIf { it.isFile }?.readText()?.takeLast(4000) }.getOrNull().orEmpty()
         val logcat =
             runCatching {
@@ -494,6 +508,9 @@ class PhoneBridge(
                     "chrootCapable" to bool(capable),
                     "capEff" to Str(KernelSu.capEff()),
                     "chroot" to bool(proot.ksuActive),
+                    "storageMode" to Str(proot.storageMode),
+                    "initMountCount" to Num(initMountCount.toDouble()),
+                    "nsHolder" to Str(nsHolder),
                     "suBinary" to Str(KernelSu.suBinary()),
                     "suId" to Str(suId?.output.orEmpty()),
                     "mountMasterExit" to Num((mm?.exitCode ?: -1).toDouble()),

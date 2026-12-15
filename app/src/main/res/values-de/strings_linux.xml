@@ -242,4 +242,8 @@
     <string name="linux_host_bridge_open">host-brücke: offen</string>
     <string name="host_bridge_confirm_title">linux-host-aktion erlauben?</string>
     <string name="host_bridge_confirm_allow">erlauben</string>
+    <string name="linux_storage_shared">speicher: geteilt</string>
+    <string name="linux_storage_ro">speicher: nur lesen</string>
+    <string name="linux_storage_rw">speicher: lesen/schreiben</string>
+    <string name="linux_storage_off">speicher: aus</string>
 </resources>

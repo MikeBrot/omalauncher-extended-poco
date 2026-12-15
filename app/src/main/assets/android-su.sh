@@ -30,6 +30,25 @@ if [ ! -x "$HOST_ROOT/system/bin/sh" ] || [ ! -x "$HOST_ROOT/system/bin/env" ]; 
 fi
 
 run_host() {
+  if [ "$HOST_ROOT" = "/proc/1/root" ]; then
+    nsenter_bin=$(command -v nsenter 2>/dev/null || true)
+    self_mnt=$(readlink /proc/self/ns/mnt 2>/dev/null || true)
+    init_mnt=$(readlink /proc/1/ns/mnt 2>/dev/null || true)
+    if [ -n "$nsenter_bin" ] && [ -x "$nsenter_bin" ] && [ -n "$self_mnt" ] && [ -n "$init_mnt" ] && [ "$self_mnt" != "$init_mnt" ]; then
+      exec "$nsenter_bin" -t 1 -m -- /system/bin/env -i \
+        PATH="$HOST_PATH" \
+        ANDROID_ROOT=/system \
+        ANDROID_DATA=/data \
+        ANDROID_STORAGE=/storage \
+        EXTERNAL_STORAGE=/sdcard \
+        HOME=/data/local/tmp \
+        USER=root \
+        LOGNAME=root \
+        SHELL=/system/bin/sh \
+        TERM="${TERM:-xterm-256color}" \
+        /system/bin/sh "$@"
+    fi
+  fi
   exec chroot "$HOST_ROOT" /system/bin/env -i \
     PATH="$HOST_PATH" \
     ANDROID_ROOT=/system \

@@ -236,4 +236,8 @@
     <string name="linux_host_bridge_open">ホスト連携: 許可</string>
     <string name="host_bridge_confirm_title">Linuxからのホスト操作を許可しますか？</string>
     <string name="host_bridge_confirm_allow">許可</string>
+    <string name="linux_storage_shared">ストレージ: 共有</string>
+    <string name="linux_storage_ro">ストレージ: 読み取り専用</string>
+    <string name="linux_storage_rw">ストレージ: 読み書き</string>
+    <string name="linux_storage_off">ストレージ: オフ</string>
 </resources>

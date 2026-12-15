@@ -252,4 +252,8 @@
     <string name="linux_host_bridge_open">хост-мост: открыт</string>
     <string name="host_bridge_confirm_title">разрешить действие linux на хосте?</string>
     <string name="host_bridge_confirm_allow">разрешить</string>
+    <string name="linux_storage_shared">хранилище: общее</string>
+    <string name="linux_storage_ro">хранилище: только чтение</string>
+    <string name="linux_storage_rw">хранилище: чтение/запись</string>
+    <string name="linux_storage_off">хранилище: выкл</string>
 </resources>

@@ -69,12 +69,18 @@ class KernelSuTest {
         assertTrue(enterChroot.contains(".local/share/pki"))
         assertTrue(enterChroot.contains("ensure_root_home_perms"))
         assertTrue(enterChroot.contains("chown \"\$owner_uid:\$owner_uid\" \"\$ROOTFS/root\""))
+        assertTrue(enterChroot.contains("verify_private_mount_ns"))
+        assertTrue(enterChroot.contains("ns-holder.info"))
+        assertTrue(enterChroot.contains("OMALAUNCHER_STORAGE_MODE"))
+        assertTrue(enterChroot.contains("remount,ro,bind"))
+        assertTrue(enterChroot.contains("is_mount_readonly"))
 
         val omaTerm = File("src/main/assets/user/oma-term").readText()
         assertTrue(omaTerm.contains("chown \"\$owner_uid:\$owner_uid\" /root"))
 
         val androidSu = File("src/main/assets/android-su.sh")
         assertTrue(androidSu.readText().contains("FIX_NULL_FDS"))
+        assertTrue(androidSu.readText().contains("nsenter"))
         val help = ProcessBuilder("/bin/sh", androidSu.absolutePath, "--help").redirectErrorStream(true).start()
         assertTrue(help.waitFor(10, TimeUnit.SECONDS))
         assertEquals(0, help.exitValue())
@@ -296,5 +302,55 @@ class KernelSuTest {
         assertNull(Proot.normalizeUnderRootfs(File(rootAbs), rootAbs, rootCanon))
         assertNull(Proot.normalizeUnderRootfs(File("/etc/passwd"), rootAbs, rootCanon))
         assertNull(Proot.normalizeUnderRootfs(File("${rootAbs}2/root/file"), rootAbs, rootCanon))
+    }
+
+    @Test
+    fun enterChrootFailsClosedWithoutPrivateMountNamespace() {
+        val sandbox = createTempDirectory("enter-chroot-guard").toFile()
+        try {
+            val rootfs = File(sandbox, "arch").apply { mkdirs() }
+            val tmpDir = File(sandbox, "tmp").apply { mkdirs() }
+            val runDir = File(sandbox, "xdg").apply { mkdirs() }
+            val stateDir = File(sandbox, "chroot-state").apply { mkdirs() }
+            val script = File("src/main/assets/enter_chroot.sh")
+            val proc =
+                ProcessBuilder(
+                    "/bin/sh",
+                    script.absolutePath,
+                    rootfs.absolutePath,
+                    tmpDir.absolutePath,
+                    runDir.absolutePath,
+                    "0",
+                    "",
+                    "",
+                    "",
+                    "true",
+                ).apply {
+                    environment()["OMALAUNCHER_IN_NS"] = "1"
+                    environment()["OMALAUNCHER_CHROOT_STATE_DIR"] = stateDir.absolutePath
+                    redirectErrorStream(true)
+                }.start()
+            assertTrue(proc.waitFor(10, TimeUnit.SECONDS))
+            val out = proc.inputStream.bufferedReader().readText()
+            assertFalse("expected fail-closed non-zero exit, got 0: $out", proc.exitValue() == 0)
+            val errLog = File(stateDir, "chroot-err.log").takeIf { it.isFile }?.readText().orEmpty()
+            assertTrue("expected mount guard log, got out=$out log=$errLog", out.contains("mount guard:") || errLog.contains("mount guard:"))
+        } finally {
+            sandbox.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun generatedUnmountAndVerifyScriptsPassShellSyntax() {
+        val unmount = Proot.unmountAllUnderScript("/data/data/dev.omalauncher/files/arch", "/data/user/0/dev.omalauncher/files/arch", "/data/user/0/dev.omalauncher/files/chroot-state", true)
+        val verify = Proot.verifyCleanMountStateScript(listOf("/data/user/0/dev.omalauncher/files/arch", "/data/data/dev.omalauncher/files/arch"), "/data/user/0/dev.omalauncher/files/chroot-state", true)
+        for (s in listOf(unmount, verify)) {
+            assertTrue(s.contains("/proc/self/mountinfo"))
+            assertTrue(s.contains("ns-holder.info"))
+            assertTrue(s.contains("/ns/mnt"))
+            val check = ProcessBuilder("/bin/sh", "-n", "-c", s).redirectErrorStream(true).start()
+            assertTrue(check.waitFor(10, TimeUnit.SECONDS))
+            assertEquals(check.inputStream.bufferedReader().readText(), 0, check.exitValue())
+        }
     }
 }

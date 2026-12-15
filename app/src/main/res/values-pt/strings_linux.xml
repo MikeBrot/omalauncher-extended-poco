@@ -247,4 +247,8 @@
     <string name="linux_host_bridge_open">ponte host: aberto</string>
     <string name="host_bridge_confirm_title">permitir ação do linux no dispositivo?</string>
     <string name="host_bridge_confirm_allow">permitir</string>
+    <string name="linux_storage_shared">armazenamento: partilhado</string>
+    <string name="linux_storage_ro">armazenamento: só leitura</string>
+    <string name="linux_storage_rw">armazenamento: leitura/escrita</string>
+    <string name="linux_storage_off">armazenamento: desligado</string>
 </resources>

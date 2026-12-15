@@ -2,6 +2,14 @@
 # Linux KernelSU chroot entrypoint for Omalauncher.
 
 RAW_ROOTFS=${1:-}
+NS_HOLDER_MODE=0
+HOLDER_READY_FILE=""
+if [ "$RAW_ROOTFS" = "--ns-holder" ]; then
+  NS_HOLDER_MODE=1
+  HOLDER_READY_FILE=${2:-}
+  shift 2 2>/dev/null || exit 1
+  RAW_ROOTFS=${1:-}
+fi
 ROOTFS=$(realpath "$RAW_ROOTFS" 2>/dev/null || printf '%s' "$RAW_ROOTFS")
 TMP_DIR=${2:-}
 RUNTIME_DIR=${3:-}
@@ -24,6 +32,7 @@ if [ -z "$STATE_DIR" ]; then
     *) STATE_DIR="$TMP_DIR" ;;
   esac
 fi
+HOLDER_INFO="$STATE_DIR/ns-holder.info"
 
 ensure_state_dir() {
   [ -n "$STATE_DIR" ] || return 0
@@ -72,7 +81,362 @@ is_private_dev_tmpfs() {
   grep -Fq " $target tmpfs " /proc/mounts 2>/dev/null
 }
 
+is_mount_readonly() {
+  target=$1
+  [ -r /proc/self/mountinfo ] || return 1
+  ro_found=1
+  saw=0
+  while read -r _id _pid _dev _root mp opts _rest; do
+    if [ "$mp" = "$target" ]; then
+      saw=1
+      case ",$opts," in
+        *,ro,*) ro_found=0 ;;
+        *) ro_found=1 ;;
+      esac
+    fi
+  done </proc/self/mountinfo
+  [ "$saw" = "1" ] && [ "$ro_found" = "0" ]
+}
+
+read_proc_starttime() {
+  stat_pid=$1
+  [ -r "/proc/$stat_pid/stat" ] || return 1
+  read -r stat_line <"/proc/$stat_pid/stat" 2>/dev/null || return 1
+  stat_rest=${stat_line##*) }
+  set -- $stat_rest
+  st=${20:-}
+  case "$st" in
+    '' | *[!0-9]*) return 1 ;;
+  esac
+  printf '%s\n' "$st"
+}
+
+arch_mount() {
+  [ -x "$ROOTFS/usr/lib/ld-linux-aarch64.so.1" ] && [ -x "$ROOTFS/usr/bin/mount" ] || return 1
+  (
+    unset LD_PRELOAD LD_LIBRARY_PATH
+    exec "$ROOTFS/usr/lib/ld-linux-aarch64.so.1" --library-path "$ROOTFS/usr/lib" "$ROOTFS/usr/bin/mount" "$@"
+  )
+}
+
+make_rslave_root() {
+  # Android toybox mount lacks --make-rslave and requires -o rslave none /.
+  /system/bin/mount -o rslave none / 2>/dev/null && return 0
+  arch_mount --make-rslave / 2>/dev/null && return 0
+  mount -o rslave none / 2>/dev/null && return 0
+  return 1
+}
+
+verify_private_mount_ns() {
+  self_mnt=$(readlink /proc/self/ns/mnt 2>/dev/null || true)
+  init_mnt=$(readlink /proc/1/ns/mnt 2>/dev/null || true)
+  case "$self_mnt:$init_mnt" in
+    mnt:\[*\]\:mnt:\[*\]) ;;
+    *)
+      log_err "mount guard: cannot verify mount namespace ($self_mnt vs $init_mnt)"
+      return 1
+      ;;
+  esac
+  if [ "$self_mnt" = "$init_mnt" ]; then
+    log_err "mount guard: refusing mount in global PID 1 mount namespace ($self_mnt)"
+    return 1
+  fi
+  [ -r /proc/self/mountinfo ] || {
+    log_err "mount guard: /proc/self/mountinfo unreadable"
+    return 1
+  }
+  saw_root=0
+  raw_clean=${RAW_ROOTFS%/}
+  root_clean=${ROOTFS%/}
+  sd_clean="$root_clean/sdcard"
+  while read -r _id _pid _dev _root mp _opts rest; do
+    [ "$mp" = "/" ] && saw_root=1
+    check_mp=0
+    if [ "$mp" = "/" ] || [ "$mp" = "$sd_clean" ]; then
+      check_mp=1
+    else
+      case "$root_clean" in
+        "$mp" | "$mp"/*) check_mp=1 ;;
+      esac
+      if [ "$check_mp" = "0" ] && [ -n "$raw_clean" ] && [ "$raw_clean" != "$root_clean" ]; then
+        case "$raw_clean" in
+          "$mp" | "$mp"/*) check_mp=1 ;;
+        esac
+      fi
+    fi
+    if [ "$check_mp" = "1" ]; then
+      rest_sp=" $rest"
+      opt_fields=${rest_sp%% - *}
+      case " $opt_fields " in
+        *" shared:"*)
+          log_err "mount guard: mountpoint $mp still has shared propagation ($opt_fields)"
+          return 1
+          ;;
+      esac
+    fi
+  done </proc/self/mountinfo
+  if [ "$saw_root" != "1" ]; then
+    log_err "mount guard: rootfs entry missing in /proc/self/mountinfo"
+    return 1
+  fi
+  return 0
+}
+
+kill_ns_processes() {
+  target_mnt=$1
+  skip_pid=${2:-0}
+  init_mnt=$(readlink /proc/1/ns/mnt 2>/dev/null || true)
+  case "$target_mnt" in
+    mnt:\[*\]) ;;
+    *) return 0 ;;
+  esac
+  [ "$target_mnt" = "$init_mnt" ] && return 0
+
+  collect_ns_pids() {
+    ls -ld /proc/[0-9]*/ns/mnt 2>/dev/null | awk -v t="$target_mnt" -v s="$skip_pid" -v self="$$" '
+      $(NF-1) == "->" {
+        v = $NF
+        gsub(/^\047|\047$/, "", v)
+        if (v == t) {
+          split($(NF-2), a, "/")
+          p = a[3]
+          if (p != "1" && p != self && p != s) print p
+        }
+      }
+    ' | tr '\n' ' '
+  }
+
+  pids=$(collect_ns_pids)
+  if [ -n "$pids" ]; then
+    kill -TERM $pids 2>/dev/null || true
+    for _i in 1 2 3 4 5; do
+      pids=$(collect_ns_pids)
+      [ -n "$pids" ] || break
+      sleep 0.2 2>/dev/null || sleep 1
+    done
+    [ -n "$pids" ] && kill -9 $pids 2>/dev/null || true
+  fi
+}
+
+parse_holder_info() {
+  HOLDER_PID=""
+  HOLDER_START=""
+  HOLDER_MNT=""
+  HOLDER_ROOTFS_INO=""
+  HOLDER_FILES_INO=""
+  [ -r "$HOLDER_INFO" ] || return 1
+  while IFS='=' read -r k v; do
+    case "$k" in
+      PID) HOLDER_PID=$v ;;
+      START) HOLDER_START=$v ;;
+      MNT) HOLDER_MNT=$v ;;
+      ROOTFS_INO) HOLDER_ROOTFS_INO=$v ;;
+      FILES_INO) HOLDER_FILES_INO=$v ;;
+    esac
+  done <"$HOLDER_INFO"
+  [ -n "$HOLDER_PID" ] && [ -n "$HOLDER_START" ] && [ -n "$HOLDER_MNT" ]
+}
+
+holder_is_valid() {
+  parse_holder_info || return 1
+  case "$HOLDER_PID" in
+    '' | *[!0-9]*) return 1 ;;
+  esac
+  [ "$HOLDER_PID" -gt 1 ] 2>/dev/null || return 1
+  kill -0 "$HOLDER_PID" 2>/dev/null || return 1
+  cur_start=$(read_proc_starttime "$HOLDER_PID" 2>/dev/null || true)
+  [ -n "$cur_start" ] && [ "$cur_start" = "$HOLDER_START" ] || return 1
+  cur_mnt=$(readlink "/proc/$HOLDER_PID/ns/mnt" 2>/dev/null || true)
+  init_mnt=$(readlink /proc/1/ns/mnt 2>/dev/null || true)
+  case "$cur_mnt" in
+    mnt:\[*\]) ;;
+    *) return 1 ;;
+  esac
+  [ "$cur_mnt" = "$HOLDER_MNT" ] && [ "$cur_mnt" != "$init_mnt" ] || return 1
+  cur_r=$(stat -c '%d:%i' "$ROOTFS" 2>/dev/null || true)
+  cur_f=$(stat -c '%d:%i' "${ROOTFS%/*}" 2>/dev/null || true)
+  [ -n "$cur_r" ] && [ "$cur_r" = "$HOLDER_ROOTFS_INO" ] && [ "$cur_f" = "$HOLDER_FILES_INO" ]
+}
+
+write_holder_info() {
+  ensure_state_dir
+  tmp_info="$STATE_DIR/.ns-holder.info.$$"
+  {
+    printf 'PID=%s\n' "$1"
+    printf 'START=%s\n' "$2"
+    printf 'MNT=%s\n' "$3"
+    printf 'ROOTFS_INO=%s\n' "$4"
+    printf 'FILES_INO=%s\n' "$5"
+  } >"$tmp_info" 2>/dev/null || return 1
+  if [ "${APP_GID:-0}" -gt 0 ] 2>/dev/null; then
+    chown "$APP_GID:$APP_GID" "$tmp_info" 2>/dev/null || true
+  fi
+  chmod 600 "$tmp_info" 2>/dev/null || true
+  mv -f "$tmp_info" "$HOLDER_INFO" 2>/dev/null || {
+    rm -f "$tmp_info" 2>/dev/null || true
+    return 1
+  }
+}
+
+cleanup_orphan_global_mounts() {
+  [ -r /proc/self/mountinfo ] || return 0
+  r1=${ROOTFS%/}
+  r2=${RAW_ROOTFS%/}
+  has_global=0
+  while read -r _i _p _d _rt m _rs; do
+    case "$m" in
+      "$r1" | "$r1"/*) has_global=1; break ;;
+    esac
+    if [ -n "$r2" ] && [ "$r2" != "$r1" ]; then
+      case "$m" in
+        "$r2" | "$r2"/*) has_global=1; break ;;
+      esac
+    fi
+  done </proc/self/mountinfo
+  [ "$has_global" = "1" ] || return 0
+
+  busy_pid=$(ls -ld /proc/[0-9]*/root /proc/[0-9]*/cwd 2>/dev/null | awk -v r1="$r1" -v r2="$r2" -v self="$$" '
+    $(NF-1) == "->" {
+      split($(NF-2), a, "/")
+      p = a[3]
+      if (p == "1" || p == self) next
+      v = $NF
+      gsub(/^\047|\047$/, "", v)
+      if (v == r1 || index(v, r1 "/") == 1 || (r2 != "" && (v == r2 || index(v, r2 "/") == 1))) {
+        print p
+        exit
+      }
+    }
+  ' || true)
+  [ -n "$busy_pid" ] && return 0
+
+  while read -r _i _p _d _rt m _rs; do
+    matched=0
+    case "$m" in
+      "$r1" | "$r1"/*) matched=1 ;;
+    esac
+    if [ "$matched" = "0" ] && [ -n "$r2" ] && [ "$r2" != "$r1" ]; then
+      case "$m" in
+        "$r2" | "$r2"/*) matched=1 ;;
+      esac
+    fi
+    [ "$matched" = "1" ] && printf '%06d %s\n' "${#m}" "$m"
+  done </proc/self/mountinfo | sort -r | while read -r _len mp; do
+    umount "$mp" 2>/dev/null || true
+  done
+}
+
+normalize_storage_mode() {
+  raw=$(printf '%s' "${OMALAUNCHER_STORAGE_MODE:-shared}" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')
+  case "$raw" in
+    shared | rw | ro | off) printf '%s\n' "$raw" ;;
+    *)
+      log_err "storage guard: unknown storage mode '$raw'; defaulting to off"
+      printf 'off\n'
+      ;;
+  esac
+}
+
+mount_storage() {
+  verify_private_mount_ns || return 1
+  mode=$(normalize_storage_mode)
+  stamp_file="$ROOTFS/dev/.omalauncher-storage-mode"
+  cur_mode=$(cat "$stamp_file" 2>/dev/null || true)
+  sd_dst="$ROOTFS/sdcard"
+
+  if [ "$cur_mode" = "$mode" ]; then
+    case "$mode" in
+      off)
+        if ! is_mounted "$sd_dst"; then
+          mkdir -p "$sd_dst" 2>/dev/null || true
+          return 0
+        fi
+        ;;
+      shared | rw)
+        if is_mounted "$sd_dst"; then
+          return 0
+        fi
+        ;;
+      ro)
+        if is_mounted "$sd_dst" && is_mount_readonly "$sd_dst"; then
+          return 0
+        fi
+        ;;
+    esac
+  fi
+
+  if is_mounted "$sd_dst"; then
+    umount "$sd_dst" 2>/dev/null || umount -l "$sd_dst" 2>/dev/null || {
+      log_err "storage guard: failed to unmount previous $sd_dst"
+      return 1
+    }
+  fi
+
+  mkdir -p "$sd_dst" 2>/dev/null || true
+  if [ "$mode" = "off" ]; then
+    printf 'off\n' >"$stamp_file" 2>/dev/null || true
+    return 0
+  fi
+
+  cand_dir=""
+  for cand in "$STORAGE_DIR" /mnt/user/0/emulated/0 /data/media/0; do
+    [ -n "$cand" ] && [ -d "$cand" ] || continue
+    cand_dir=$cand
+    break
+  done
+  if [ -z "$cand_dir" ]; then
+    printf 'off\n' >"$stamp_file" 2>/dev/null || true
+    return 0
+  fi
+
+  case "$mode" in
+    shared)
+      src="$cand_dir/Omalauncher"
+      mkdir -p "$src" 2>>"$LOG_FILE" || {
+        log_err "storage guard: failed to create $src"
+        return 1
+      }
+      if [ "$cand_dir" = "/data/media/0" ]; then
+        chown 1023:1023 "$src" 2>/dev/null || true
+        chmod 2770 "$src" 2>/dev/null || true
+        cand_ctx=$(stat -c %C "$cand_dir" 2>/dev/null || true)
+        [ -n "$cand_ctx" ] && chcon "$cand_ctx" "$src" 2>/dev/null || true
+      fi
+      mount -o bind "$src" "$sd_dst" 2>>"$LOG_FILE" || {
+        log_err "storage guard: bind mount failed for shared ($src -> $sd_dst)"
+        return 1
+      }
+      printf 'shared\n' >"$stamp_file" 2>/dev/null || true
+      ;;
+    rw)
+      mount -o bind "$cand_dir" "$sd_dst" 2>>"$LOG_FILE" || {
+        log_err "storage guard: bind mount failed for rw ($cand_dir -> $sd_dst)"
+        return 1
+      }
+      printf 'rw\n' >"$stamp_file" 2>/dev/null || true
+      ;;
+    ro)
+      mount -o bind "$cand_dir" "$sd_dst" 2>>"$LOG_FILE" || {
+        log_err "storage guard: bind mount failed for ro ($cand_dir -> $sd_dst)"
+        return 1
+      }
+      arch_mount -o remount,ro,bind "$sd_dst" 2>>"$LOG_FILE" \
+        || /system/bin/mount -o remount,ro,bind "$sd_dst" 2>>"$LOG_FILE" \
+        || true
+      if ! is_mount_readonly "$sd_dst"; then
+        umount "$sd_dst" 2>/dev/null || umount -l "$sd_dst" 2>/dev/null || true
+        log_err "storage guard: failed to remount $sd_dst read-only; leaving unmounted"
+        printf 'off\n' >"$stamp_file" 2>/dev/null || true
+        return 1
+      fi
+      printf 'ro\n' >"$stamp_file" 2>/dev/null || true
+      ;;
+  esac
+  return 0
+}
+
 bind_dir() {
+  verify_private_mount_ns || return 1
   src=$1
   dst=$2
   fix_perms=$3
@@ -98,6 +462,7 @@ copy_dev_node() {
   [ -e "/dev/$node" ] || return 0
   target="$ROOTFS/dev/$node"
   if [ -d "/dev/$node" ]; then
+    verify_private_mount_ns || return 1
     mkdir -p "$target" 2>/dev/null || return 0
     is_mounted "$target" || mount -o bind "/dev/$node" "$target" 2>>"$LOG_FILE" || true
   else
@@ -374,6 +739,7 @@ setup_mounts() {
   fi
   ensure_state_dir
   LOG_FILE="$STATE_DIR/chroot-err.log"
+  verify_private_mount_ns || return 1
 
   LOCK_DIR="$STATE_DIR/.chroot-mount.lock"
   i=0
@@ -481,15 +847,7 @@ setup_mounts() {
   # Wayland and XDG clients expect XDG_RUNTIME_DIR to stay 0700 rather than group-writable.
   bind_dir "$RUNTIME_DIR" "$ROOTFS/run/user/0" 0 || return 1
 
-  if ! is_mounted "$ROOTFS/sdcard"; then
-    mkdir -p "$ROOTFS/sdcard" 2>/dev/null || true
-    for cand in "$STORAGE_DIR" /mnt/user/0/emulated/0 /data/media/0; do
-      [ -n "$cand" ] && [ -d "$cand" ] || continue
-      if mount -o bind "$cand" "$ROOTFS/sdcard" 2>>"$LOG_FILE"; then
-        break
-      fi
-    done
-  fi
+  mount_storage || return 1
 
   if [ -n "$CJK_FONT" ] && [ -f "$CJK_FONT" ]; then
     dst_font="$ROOTFS/usr/share/fonts/android/NotoSansCJK-Regular.ttc"
@@ -664,10 +1022,155 @@ if [ "${OMALAUNCHER_PROBE_GPU_ENV:-0}" = "1" ]; then
   exit 0
 fi
 
+if [ "$NS_HOLDER_MODE" = "1" ]; then
+  write_holder_ready() {
+    [ -n "$HOLDER_READY_FILE" ] || return 0
+    rtmp="${HOLDER_READY_FILE}.tmp.$$"
+    printf '%s\n' "$1" >"$rtmp" 2>/dev/null || return 0
+    mv -f "$rtmp" "$HOLDER_READY_FILE" 2>/dev/null || rm -f "$rtmp" 2>/dev/null || true
+  }
+
+  make_rslave_root || true
+  if ! verify_private_mount_ns || ! setup_mounts; then
+    write_holder_ready "FAIL"
+    exit 1
+  fi
+
+  HOLDER_MNT=$(readlink /proc/self/ns/mnt 2>/dev/null || true)
+  HOLDER_START=$(read_proc_starttime "$$" 2>/dev/null || true)
+  ROOTFS_INO=$(stat -c '%d:%i' "$ROOTFS" 2>/dev/null || true)
+  FILES_INO=$(stat -c '%d:%i' "${ROOTFS%/*}" 2>/dev/null || true)
+  if [ -z "$HOLDER_MNT" ] || [ -z "$HOLDER_START" ] || [ -z "$ROOTFS_INO" ] || [ -z "$FILES_INO" ] || ! write_holder_info "$$" "$HOLDER_START" "$HOLDER_MNT" "$ROOTFS_INO" "$FILES_INO"; then
+    log_err "mount guard: failed to record namespace holder metadata"
+    write_holder_ready "FAIL"
+    exit 1
+  fi
+  write_holder_ready "OK $$"
+
+  interval=${OMALAUNCHER_WATCHDOG_INTERVAL:-15}
+  sp=""
+  trap '[ -n "$sp" ] && kill "$sp" 2>/dev/null || true; exit 0' TERM INT HUP
+  while :; do
+    sleep "$interval" &
+    sp=$!
+    wait "$sp" 2>/dev/null || true
+    sp=""
+    cur_r=$(stat -c '%d:%i' "$ROOTFS" 2>/dev/null || true)
+    cur_f=$(stat -c '%d:%i' "${ROOTFS%/*}" 2>/dev/null || true)
+    if [ ! -d "$ROOTFS" ] || [ -z "$cur_r" ] || [ "$cur_r" != "$ROOTFS_INO" ] || [ "$cur_f" != "$FILES_INO" ]; then
+      kill_ns_processes "$HOLDER_MNT" "$$"
+      rm -f "$HOLDER_INFO" 2>/dev/null || true
+      exit 0
+    fi
+  done
+fi
+
+if [ "${OMALAUNCHER_IN_NS:-0}" != "1" ]; then
+  UNSHARE_BIN=/system/bin/unshare
+  [ -x "$UNSHARE_BIN" ] || UNSHARE_BIN=$(command -v unshare 2>/dev/null || true)
+  NSENTER_BIN=/system/bin/nsenter
+  [ -x "$NSENTER_BIN" ] || NSENTER_BIN=$(command -v nsenter 2>/dev/null || true)
+  if [ -z "$UNSHARE_BIN" ] || [ ! -x "$UNSHARE_BIN" ] || [ -z "$NSENTER_BIN" ] || [ ! -x "$NSENTER_BIN" ]; then
+    log_err "mount guard: unshare/nsenter missing in PATH=$PATH"
+    exit 1
+  fi
+  SETSID_BIN=/system/bin/setsid
+  [ -x "$SETSID_BIN" ] || SETSID_BIN=$(command -v setsid 2>/dev/null || true)
+
+  if ! holder_is_valid; then
+    ensure_state_dir
+    bootstrap_holder() {
+      if holder_is_valid; then
+        return 0
+      fi
+      rm -f "$HOLDER_INFO" 2>/dev/null || true
+      cleanup_orphan_global_mounts
+      READY_FILE="$STATE_DIR/.ns-holder-ready.$$"
+      rm -f "$READY_FILE" 2>/dev/null || true
+      if [ -n "$SETSID_BIN" ] && [ -x "$SETSID_BIN" ]; then
+        "$SETSID_BIN" "$UNSHARE_BIN" -m /system/bin/sh "$0" --ns-holder "$READY_FILE" "$@" </dev/null >/dev/null 2>&1 9>&- &
+      else
+        "$UNSHARE_BIN" -m /system/bin/sh "$0" --ns-holder "$READY_FILE" "$@" </dev/null >/dev/null 2>&1 9>&- &
+      fi
+      h_spawn=$!
+      wi=0
+      ready_val=""
+      while [ "$wi" -lt 150 ]; do
+        if [ -r "$READY_FILE" ]; then
+          read -r ready_val <"$READY_FILE" 2>/dev/null || true
+          [ -n "$ready_val" ] && break
+        fi
+        if ! kill -0 "$h_spawn" 2>/dev/null; then
+          [ -r "$READY_FILE" ] && read -r ready_val <"$READY_FILE" 2>/dev/null || true
+          break
+        fi
+        wi=$((wi + 1))
+        sleep 0.1 2>/dev/null || sleep 1
+      done
+      rm -f "$READY_FILE" 2>/dev/null || true
+      case "$ready_val" in
+        OK\ *) return 0 ;;
+        *)
+          log_err "mount guard: private mount namespace holder failed ($ready_val)"
+          return 1
+          ;;
+      esac
+    }
+
+    if command -v flock >/dev/null 2>&1; then
+      (
+        flock -x 9
+        bootstrap_holder "$@"
+      ) 9>"$STATE_DIR/.chroot-ns.lock" || exit 1
+    else
+      ns_lock="$STATE_DIR/.chroot-ns-dir.lock"
+      li=0
+      while ! mkdir "$ns_lock" 2>/dev/null; do
+        lpid=$(cat "$ns_lock/pid" 2>/dev/null || true)
+        if [ -n "$lpid" ] && ! kill -0 "$lpid" 2>/dev/null; then
+          rm -rf "$ns_lock" 2>/dev/null || true
+          continue
+        fi
+        li=$((li + 1))
+        [ "$li" -ge 150 ] && break
+        sleep 0.1 2>/dev/null || sleep 1
+      done
+      printf '%s\n' "$$" >"$ns_lock/pid" 2>/dev/null || true
+      trap 'rm -rf "$ns_lock" 2>/dev/null || true' EXIT INT TERM
+      bootstrap_holder "$@" || exit 1
+      rm -rf "$ns_lock" 2>/dev/null || true
+      trap - EXIT INT TERM
+    fi
+
+    if ! holder_is_valid; then
+      log_err "mount guard: namespace holder invalid after bootstrap"
+      exit 1
+    fi
+  fi
+
+  export OMALAUNCHER_IN_NS=1
+  exec "$NSENTER_BIN" -t "$HOLDER_PID" -m -- /system/bin/sh "$0" "$@"
+fi
+
+verify_private_mount_ns || exit 1
+
 if [ ! -e "$ROOTFS/dev/.omalauncher-ready" ] || [ ! -e "$ROOTFS/proc/self" ]; then
   setup_mounts || exit 1
 else
   ensure_gpu_dev_nodes
+  desired_storage=$(normalize_storage_mode)
+  cur_storage=$(cat "$ROOTFS/dev/.omalauncher-storage-mode" 2>/dev/null || true)
+  if [ "$cur_storage" != "$desired_storage" ] || { [ "$desired_storage" != "off" ] && ! is_mounted "$ROOTFS/sdcard"; }; then
+    ensure_state_dir
+    if command -v flock >/dev/null 2>&1; then
+      (
+        flock -x 9
+        mount_storage
+      ) 9>"$STATE_DIR/.chroot-storage.lock" || exit 1
+    else
+      mount_storage || exit 1
+    fi
+  fi
   if ! is_mounted "$ROOTFS/var/lib/omalauncher/config/widgets" && [ -n "$DATA_BINDS" ]; then
     case "$DATA_BINDS" in
       */root/.config/omalauncher/*)

@@ -9,6 +9,7 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.edit
 import dev.omalauncher.storage.LauncherData
 import dev.omalauncher.storage.PhoneStorage
+import dev.omalauncher.theme.Style
 import dev.omalauncher.upgrade.Managed
 import dev.omalauncher.upgrade.Policy
 import java.io.File
@@ -113,22 +114,35 @@ class Proot(
 
     private val fixedBinds = listOf("/tmp" to tmpDir, "/dev/shm" to tmpDir, GUEST_RUNTIME_DIR to runtimeDir) + dataBinds
 
+    @Volatile var storageMode: String = Style.LINUX_STORAGE_MODE.default
+
     private val storageBinds = if (PhoneStorage.supported()) listOf(PhoneStorage.GUEST to PhoneStorage.root) else emptyList()
 
-    private val binds = fixedBinds + storageBinds
+    private fun activeStorageBinds(): List<Pair<String, File>> {
+        if (!ksuActive) return storageBinds
+        if (!PhoneStorage.supported()) return emptyList()
+        return when (storageMode) {
+            "off" -> emptyList()
+            "shared" -> listOf(PhoneStorage.GUEST to File(PhoneStorage.root, "Omalauncher"))
+            else -> storageBinds
+        }
+    }
+
+    private fun currentBinds(): List<Pair<String, File>> = fixedBinds + activeStorageBinds()
 
     /** Android's CJK font is the one file bound: the rootfs has only its empty stand-in, which the built-in terminal failed to read as a font. */
     fun hostFile(guestPath: String): File {
         if (guestPath == GUEST_CJK_FONT && cjkFont.isFile) return cjkFont
-        for ((guest, host) in binds + sharedConfigBinds) {
+        for ((guest, host) in currentBinds() + sharedConfigBinds) {
             if (guestPath == guest || guestPath.startsWith("$guest/")) return File(host, guestPath.removePrefix(guest).removePrefix("/"))
         }
         return File(rootfs, guestPath.removePrefix("/"))
     }
 
-    private val visible by lazy { (listOf(rootfs) + (binds + sharedConfigBinds).map { it.second }).map { it.canonicalFile } }
-
-    fun guestVisible(real: File) = visible.any { real.startsWith(it) }
+    fun guestVisible(real: File): Boolean {
+        val visible = (listOf(rootfs) + (currentBinds() + sharedConfigBinds).map { it.second }).map { it.canonicalFile }
+        return visible.any { real.startsWith(it) }
+    }
 
     private val storageMount get() = File(rootfs, PhoneStorage.GUEST.removePrefix("/"))
 
@@ -142,7 +156,7 @@ class Proot(
     fun guestFile(guestPath: String): File? = runCatching { guestFs.host(guestPath) }.getOrNull()
 
     fun guestPath(host: File): String? {
-        for ((guest, dir) in binds + sharedConfigBinds) {
+        for ((guest, dir) in currentBinds() + sharedConfigBinds) {
             if (host.startsWith(dir)) return (guest + "/" + host.relativeTo(dir).path).trimEnd('/')
         }
         return if (host.startsWith(rootfs)) "/" + host.relativeTo(rootfs).path else null
@@ -157,6 +171,9 @@ class Proot(
         if (useKsu) {
             thread(name = "ksu-grant", isDaemon = true) {
                 runCatching { KernelSu.grantAppPrivileges(context.packageName) }.onFailure { Log.w("proot", "ksu-grant", it) }
+            }
+            if (!File(chrootStateDir, "ns-holder.info").isFile) {
+                ksuUnmountAll()
             }
             clearContentsRootSafe(tmpDir)
             clearContentsRootSafe(runtimeDir)
@@ -294,6 +311,7 @@ class Proot(
                 "OMALAUNCHER_WAYLAND=${shellQuote(waylandSocket.name)}",
                 "OMALAUNCHER_GRAPHICS_ENV=${shellQuote(graphicsEnv.joinToString("\n"))}",
                 "OMALAUNCHER_CHROOT_STATE_DIR=${shellQuote(statePath)}",
+                "OMALAUNCHER_STORAGE_MODE=${shellQuote(storageMode)}",
                 "OMALAUNCHER_RUN_AS_ALARM=${if (dropUid) "1" else "0"}",
             ).joinToString(" ")
         val inner =
@@ -322,8 +340,28 @@ class Proot(
         return KernelSu.fixAppAccess(uid, rootCanon, "$rootCanon/root", filesDir.absolutePath, normalized)
     }
 
+    fun syncStorageMode(mode: String) {
+        storageMode = mode
+        if (ksuActive && File(chrootStateDir, "ns-holder.info").isFile && !stopped) {
+            runCatching { run("true") }
+        }
+    }
+
     internal fun ksuUnmountAll() {
         unmountAllUnder(rootfs)
+    }
+
+    internal fun verifyCleanMountStateScript(
+        targets: List<File>,
+        includeHolderState: Boolean = true,
+    ): String {
+        val paths =
+            targets.flatMap { f ->
+                val abs = f.absolutePath.trimEnd('/')
+                val canon = runCatching { f.canonicalPath }.getOrDefault(abs).trimEnd('/')
+                listOf(abs, canon)
+            }.filter { it.isNotEmpty() }.distinct()
+        return verifyCleanMountStateScript(paths, chrootStateDir.absolutePath, includeHolderState)
     }
 
     internal fun unmountAllUnder(target: File = rootfs): Boolean {
@@ -331,41 +369,9 @@ class Proot(
         val rootCanonical = runCatching { target.canonicalPath }.getOrDefault(target.absolutePath).trimEnd('/')
         val rootAbsolute = target.absolutePath.trimEnd('/')
         if (rootCanonical.isEmpty() || rootAbsolute.isEmpty()) return false
-        val q1 = shellQuote(rootCanonical)
-        val q2 = shellQuote(rootAbsolute)
-        val script =
-            "r=$q1; r2=$q2; " +
-                "list_pids() { " +
-                "for p in /proc/[0-9]*; do " +
-                "pid=\${p#/proc/}; [ \"\$pid\" = \"\$\$\" ] && continue; " +
-                "pr=\$(readlink \"\$p/root\" 2>/dev/null); pc=\$(readlink \"\$p/cwd\" 2>/dev/null); " +
-                "case \"\$pr\" in \"\$r\"|\"\$r\"/*|\"\$r2\"|\"\$r2\"/*) printf '%s ' \"\$pid\"; continue ;; esac; " +
-                "case \"\$pc\" in \"\$r\"|\"\$r\"/*|\"\$r2\"|\"\$r2\"/*) printf '%s ' \"\$pid\" ;; esac; " +
-                "done; }; " +
-                "pids=\$(list_pids); " +
-                "if [ -n \"\$pids\" ]; then " +
-                "kill -TERM \$pids 2>/dev/null || true; " +
-                "for _ in 1 2 3 4 5; do " +
-                "pids=\$(list_pids); [ -z \"\$pids\" ] && break; sleep 0.2; " +
-                "done; " +
-                "[ -n \"\$pids\" ] && kill -9 \$pids 2>/dev/null || true; sleep 0.2; " +
-                "fi; " +
-                "sync 2>/dev/null || true; " +
-                "unmount_pass() { " +
-                "while read -r _i _p _d _rt m _rs; do " +
-                "case \"\$m\" in \"\$r\"|\"\$r\"/*|\"\$r2\"|\"\$r2\"/*) printf '%06d %s\\n' \"\${#m}\" \"\$m\" ;; esac; " +
-                "done < /proc/self/mountinfo | sort -r | " +
-                "while read -r _len m; do umount \"\$m\" 2>/dev/null || true; done; }; " +
-                "has_mounts() { " +
-                "while read -r _i _p _d _rt m _rs; do " +
-                "case \"\$m\" in \"\$r\"|\"\$r\"/*|\"\$r2\"|\"\$r2\"/*) return 0 ;; esac; " +
-                "done < /proc/self/mountinfo; return 1; }; " +
-                "unmount_pass; " +
-                "if has_mounts; then sleep 0.2; unmount_pass; fi; " +
-                "rem=0; while read -r _i _p _d _rt m _rs; do " +
-                "case \"\$m\" in \"\$r\"|\"\$r\"/*|\"\$r2\"|\"\$r2\"/*) printf 'STILL_MOUNTED:%s\\n' \"\$m\"; rem=1 ;; esac; " +
-                "done < /proc/self/mountinfo; " +
-                "[ \"\$rem\" -eq 0 ]"
+        val rootfsCanonical = runCatching { rootfs.canonicalPath }.getOrDefault(rootfs.absolutePath).trimEnd('/')
+        val isRootfs = rootCanonical == rootfsCanonical || rootAbsolute == rootfs.absolutePath.trimEnd('/')
+        val script = unmountAllUnderScript(rootCanonical, rootAbsolute, chrootStateDir.absolutePath, isRootfs)
         val res = runCatching { KernelSu.exec(script, timeoutSeconds = 20, mountMaster = true) }.getOrNull()
         if (res == null || !res.ok) {
             Log.w("proot", "unmountAllUnder($rootCanonical) failed: ${res?.output?.takeLast(300)}")
@@ -506,6 +512,148 @@ class Proot(
         private const val FAST_LANE = "/usr/local/lib/libfastpath.so"
 
         private const val GUEST_CJK_FONT = "/usr/share/fonts/android/NotoSansCJK-Regular.ttc"
+
+        internal fun verifyCleanMountStateScript(
+            targetPaths: List<String>,
+            stateDirPath: String,
+            includeHolderState: Boolean = true,
+        ): String {
+            val clean = targetPaths.map { it.trimEnd('/') }.filter { it.isNotEmpty() }.distinct()
+            val mountCases = clean.joinToString("|") { p -> val q = shellQuote(p); "$q|$q/*" }
+            val qState = shellQuote(stateDirPath.trimEnd('/'))
+            val targetSpace = shellQuote(clean.joinToString("\n"))
+            val holderFn =
+                if (includeHolderState) {
+                    "holder_info=$qState/ns-holder.info; " +
+                        "if [ -r \"\$holder_info\" ]; then " +
+                        "h_pid=''; h_start=''; h_mnt=''; " +
+                        "while IFS='=' read -r k v; do " +
+                        "case \"\$k\" in PID) h_pid=\$v ;; START) h_start=\$v ;; MNT) h_mnt=\$v ;; esac; " +
+                        "done < \"\$holder_info\"; " +
+                        "case \"\$h_mnt\" in mnt:\\[*\\]) " +
+                        "if [ \"\$h_mnt\" != \"\$init_mnt\" ]; then " +
+                        "ns_hit=\$(ls -ld /proc/[0-9]*/ns/mnt 2>/dev/null | awk -v t=\"\$h_mnt\" '" +
+                        "\$(NF-1) == \"->\" { v = \$NF; gsub(/^\\047|\\047\$/, \"\", v); if (v == t) { print 1; exit } }'); " +
+                        "[ \"\$ns_hit\" = \"1\" ] && return 0; " +
+                        "fi ;; esac; " +
+                        "if [ -n \"\$h_pid\" ] && [ -r \"/proc/\$h_pid/stat\" ]; then " +
+                        "read -r sl < \"/proc/\$h_pid/stat\" 2>/dev/null || sl=''; " +
+                        "if [ -n \"\$sl\" ]; then " +
+                        "st=\$(sr=\${sl##*) }; set -- \$sr; printf '%s' \"\${20:-}\"); " +
+                        "[ -n \"\$h_start\" ] && [ \"\$st\" = \"\$h_start\" ] && return 0; " +
+                        "fi; fi; fi; "
+                } else {
+                    ""
+                }
+            val rootChecks =
+                if (mountCases.isEmpty()) {
+                    ""
+                } else {
+                    "while read -r _i _p _d _rt m _rs; do " +
+                        "case \"\$m\" in $mountCases) return 0 ;; esac; " +
+                        "done < /proc/self/mountinfo; " +
+                        "root_hit=\$(ls -ld /proc/[0-9]*/root /proc/[0-9]*/cwd 2>/dev/null | awk -v targets=$targetSpace -v self=\"\$\$\" '" +
+                        "BEGIN { n = split(targets, arr, \"\\n\") } " +
+                        "\$(NF-1) == \"->\" { split(\$(NF-2), a, \"/\"); p = a[3]; if (p == \"1\" || p == self) next; " +
+                        "v = \$NF; gsub(/^\\047|\\047\$/, \"\", v); " +
+                        "for (i = 1; i <= n; i++) { t = arr[i]; if (t != \"\" && (v == t || index(v, t \"/\") == 1)) { print 1; exit } } }'); " +
+                        "[ \"\$root_hit\" = \"1\" ] && return 0; "
+                }
+            return "has_mounts_under() { " +
+                "init_mnt=\$(readlink /proc/1/ns/mnt 2>/dev/null || true); " +
+                rootChecks +
+                holderFn +
+                "return 1; }; "
+        }
+
+        internal fun unmountAllUnderScript(
+            rootCanonical: String,
+            rootAbsolute: String,
+            stateDirPath: String,
+            clearHolderState: Boolean,
+        ): String {
+            val q1 = shellQuote(rootCanonical.trimEnd('/'))
+            val q2 = shellQuote(rootAbsolute.trimEnd('/'))
+            val qState = shellQuote(stateDirPath.trimEnd('/'))
+            val holderCheck =
+                if (clearHolderState) {
+                    "holder_info=$qState/ns-holder.info; " +
+                        "if [ -r \"\$holder_info\" ]; then " +
+                        "h_pid=''; h_mnt=''; " +
+                        "while IFS='=' read -r k v; do " +
+                        "case \"\$k\" in PID) h_pid=\$v ;; MNT) h_mnt=\$v ;; esac; " +
+                        "done < \"\$holder_info\"; " +
+                        "case \"\$h_mnt\" in mnt:\\[*\\]) [ \"\$h_mnt\" != \"\$init_mnt\" ] && add_mnt \"\$h_mnt\" ;; esac; " +
+                        "if [ -n \"\$h_pid\" ] && [ -r \"/proc/\$h_pid/ns/mnt\" ]; then " +
+                        "cm=\$(readlink \"/proc/\$h_pid/ns/mnt\" 2>/dev/null || true); " +
+                        "case \"\$cm\" in mnt:\\[*\\]) [ \"\$cm\" != \"\$init_mnt\" ] && add_mnt \"\$cm\" ;; esac; " +
+                        "fi; fi; "
+                } else {
+                    ""
+                }
+            val cleanHolder =
+                if (clearHolderState) {
+                    "rm -f $qState/ns-holder.info $qState/.ns-holder-ready.* 2>/dev/null || true; "
+                } else {
+                    ""
+                }
+            return "r=$q1; r2=$q2; " +
+                "init_mnt=\$(readlink /proc/1/ns/mnt 2>/dev/null || true); " +
+                "ns_set=''; " +
+                "add_mnt() { case \" \$ns_set \" in *\" \$1 \"*) ;; *) ns_set=\"\$ns_set \$1\" ;; esac; }; " +
+                holderCheck +
+                "root_pids=\$(ls -ld /proc/[0-9]*/root /proc/[0-9]*/cwd 2>/dev/null | awk -v r1=\"\$r\" -v r2=\"\$r2\" -v self=\"\$\$\" '" +
+                "\$(NF-1) == \"->\" { split(\$(NF-2), a, \"/\"); p = a[3]; if (p == \"1\" || p == self) next; " +
+                "v = \$NF; gsub(/^\\047|\\047\$/, \"\", v); " +
+                "if (v == r1 || index(v, r1 \"/\") == 1 || (r2 != \"\" && (v == r2 || index(v, r2 \"/\") == 1))) seen[p] = 1 } " +
+                "END { for (p in seen) print p }'); " +
+                "for pid in \$root_pids; do " +
+                "pm=\$(readlink \"/proc/\$pid/ns/mnt\" 2>/dev/null || true); " +
+                "case \"\$pm\" in mnt:\\[*\\]) [ \"\$pm\" != \"\$init_mnt\" ] && add_mnt \"\$pm\" ;; esac; " +
+                "done; " +
+                "list_pids() { " +
+                "{ if [ -n \"\$ns_set\" ]; then " +
+                "ls -ld /proc/[0-9]*/ns/mnt 2>/dev/null | awk -v nss=\" \$ns_set \" -v self=\"\$\$\" '" +
+                "\$(NF-1) == \"->\" { v = \$NF; gsub(/^\\047|\\047\$/, \"\", v); " +
+                "if (index(nss, \" \" v \" \") > 0) { split(\$(NF-2), a, \"/\"); p = a[3]; if (p != \"1\" && p != self) print p } }'; " +
+                "fi; " +
+                "ls -ld /proc/[0-9]*/root /proc/[0-9]*/cwd 2>/dev/null | awk -v r1=\"\$r\" -v r2=\"\$r2\" -v self=\"\$\$\" '" +
+                "\$(NF-1) == \"->\" { split(\$(NF-2), a, \"/\"); p = a[3]; if (p == \"1\" || p == self) next; " +
+                "v = \$NF; gsub(/^\\047|\\047\$/, \"\", v); " +
+                "if (v == r1 || index(v, r1 \"/\") == 1 || (r2 != \"\" && (v == r2 || index(v, r2 \"/\") == 1))) print p }'; " +
+                "} | awk '!seen[\$1]++' | tr '\\n' ' '; }; " +
+                "pids=\$(list_pids); " +
+                "if [ -n \"\$pids\" ]; then " +
+                "kill -TERM \$pids 2>/dev/null || true; " +
+                "for _ in 1 2 3 4 5; do " +
+                "pids=\$(list_pids); [ -z \"\$pids\" ] && break; sleep 0.2; " +
+                "done; " +
+                "if [ -n \"\$pids\" ]; then " +
+                "kill -9 \$pids 2>/dev/null || true; " +
+                "for _ in 1 2 3 4 5; do " +
+                "pids=\$(list_pids); [ -z \"\$pids\" ] && break; sleep 0.2; " +
+                "done; " +
+                "fi; fi; " +
+                cleanHolder +
+                "sync 2>/dev/null || true; " +
+                "unmount_pass() { " +
+                "while read -r _i _p _d _rt m _rs; do " +
+                "case \"\$m\" in \"\$r\"|\"\$r\"/*|\"\$r2\"|\"\$r2\"/*) printf '%06d %s\\n' \"\${#m}\" \"\$m\" ;; esac; " +
+                "done < /proc/self/mountinfo | sort -r | " +
+                "while read -r _len m; do umount \"\$m\" 2>/dev/null || true; done; }; " +
+                "has_mounts() { " +
+                "while read -r _i _p _d _rt m _rs; do " +
+                "case \"\$m\" in \"\$r\"|\"\$r\"/*|\"\$r2\"|\"\$r2\"/*) return 0 ;; esac; " +
+                "done < /proc/self/mountinfo; return 1; }; " +
+                "unmount_pass; " +
+                "if has_mounts; then sleep 0.2; unmount_pass; fi; " +
+                "rem=0; while read -r _i _p _d _rt m _rs; do " +
+                "case \"\$m\" in \"\$r\"|\"\$r\"/*|\"\$r2\"|\"\$r2\"/*) printf 'STILL_MOUNTED:%s\\n' \"\$m\"; rem=1 ;; esac; " +
+                "done < /proc/self/mountinfo; " +
+                "rem_pids=\$(list_pids); " +
+                "if [ -n \"\$rem_pids\" ]; then printf 'STILL_ALIVE:%s\\n' \"\$rem_pids\"; rem=1; fi; " +
+                "[ \"\$rem\" -eq 0 ]"
+        }
 
         internal fun normalizeUnderRootfs(
             file: File,

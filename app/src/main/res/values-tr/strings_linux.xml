@@ -241,4 +241,8 @@
     <string name="linux_host_bridge_open">ana bilgisayar köprüsü: açık</string>
     <string name="host_bridge_confirm_title">linux ana bilgisayar eylemine izin verilsin mi?</string>
     <string name="host_bridge_confirm_allow">izin ver</string>
+    <string name="linux_storage_shared">depolama: paylaşılan</string>
+    <string name="linux_storage_ro">depolama: salt okunur</string>
+    <string name="linux_storage_rw">depolama: okuma/yazma</string>
+    <string name="linux_storage_off">depolama: kapalı</string>
 </resources>

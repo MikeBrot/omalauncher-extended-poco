@@ -74,6 +74,11 @@ class Snapshots(
         }
     }
 
+    suspend fun takeNowSync(): Boolean =
+        mutex.withLock {
+            take(SnapshotReason.Manual) { job = it }
+        }
+
     fun delete(id: String) {
         if (busy || !SnapshotPlan.isValidId(id)) return
         scope.launch {
@@ -223,6 +228,7 @@ class Snapshots(
         val tarBin = shellQuote(File(proot.rootfs, "usr/bin/tar").absolutePath)
         val zstdBin = shellQuote(File(proot.rootfs, "usr/bin/zstd").absolutePath)
         val tarRcFile = shellQuote(File(parentDir, ".tar.rc").absolutePath)
+        val mountCheckFn = proot.verifyCleanMountStateScript(listOf(proot.rootfs))
         val body =
             if (useZstd) {
                 "[ -x \"\$ld_bin\" ] && [ -x \"\$tar_bin\" ] && [ -x \"\$zstd_bin\" ] || exit 1; " +
@@ -232,15 +238,16 @@ class Snapshots(
                     "zstd_rc=\$?; tar_rc=\$(cat $tarRcFile 2>/dev/null || echo 1); rm -f $tarRcFile; " +
                     "[ \"\$tar_rc\" -eq 0 ] && [ \"\$zstd_rc\" -eq 0 ] && chmod 644 $dst"
             } else {
-                "if [ -x \"\$ld_bin\" ] && [ -x \"\$tar_bin\" ]; then " +
-                    "\"\$ld_bin\" --library-path \"\$lib_dir\" \"\$tar_bin\" --numeric-owner --one-file-system $excludes -C $rootfs -czf $dst .; " +
-                    "else /system/bin/tar -czf $dst -C $rootfs .; fi && chmod 644 $dst"
+                "[ -x \"\$ld_bin\" ] && [ -x \"\$tar_bin\" ] || exit 1; " +
+                    "\"\$ld_bin\" --library-path \"\$lib_dir\" \"\$tar_bin\" --numeric-owner --one-file-system $excludes -C $rootfs -czf $dst . && chmod 644 $dst"
             }
         val script =
             "unset LD_PRELOAD LD_LIBRARY_PATH; " +
+                mountCheckFn +
+                "if has_mounts_under; then echo 'active chroot mounts or processes remain' >&2; exit 1; fi; " +
                 "ld_bin=$ldBin; lib_dir=$libDir; tar_bin=$tarBin; zstd_bin=$zstdBin; " +
                 "mkdir -p ${shellQuote(parentDir.absolutePath)} || exit 1; $body"
-        val res = KernelSu.exec(script, timeoutSeconds = 300)
+        val res = KernelSu.exec(script, timeoutSeconds = 300, mountMaster = true)
         if (!res.ok) Log.w(TAG, "root snapshot failed (${res.exitCode}): ${res.output.takeLast(300)}")
         return res.ok
     }
@@ -275,18 +282,12 @@ class Snapshots(
             return false
         }
         val filesCanonical = runCatching { proot.filesDir.canonicalFile }.getOrDefault(proot.filesDir)
-        val rootfsCanonical = runCatching { proot.rootfs.canonicalPath }.getOrDefault(proot.rootfs.absolutePath).trimEnd('/')
         val rootfsAbsolute = proot.rootfs.absolutePath.trimEnd('/')
         val stagingAbsolute = stagingDir.absolutePath.trimEnd('/')
-        val stagingCanonical = File(filesCanonical, "arch.restore").path.trimEnd('/')
         val backupAbsolute = backupDir.absolutePath.trimEnd('/')
-        val backupCanonical = File(filesCanonical, "arch.old").path.trimEnd('/')
         val rootfs = shellQuote(rootfsAbsolute)
-        val rootfsCanon = shellQuote(rootfsCanonical)
         val staging = shellQuote(stagingAbsolute)
-        val stagingCanon = shellQuote(stagingCanonical)
         val backup = shellQuote(backupAbsolute)
-        val backupCanon = shellQuote(backupCanonical)
         val src = shellQuote(archive.absolutePath)
         val isZstd = archive.name.endsWith(".zst")
         val ldBin = shellQuote(File(proot.rootfs, "usr/lib/ld-linux-aarch64.so.1").absolutePath)
@@ -294,14 +295,7 @@ class Snapshots(
         val tarBin = shellQuote(File(proot.rootfs, "usr/bin/tar").absolutePath)
         val zstdBin = shellQuote(File(proot.rootfs, "usr/bin/zstd").absolutePath)
         val zstdRcFile = shellQuote(File(proot.filesDir, "arch.restore.zstd.rc").absolutePath)
-        val mountCheckFn =
-            "has_mounts_under() { " +
-                "while read -r _i _p _d _rt m _rs; do " +
-                "case \"\$m\" in " +
-                "$rootfs|$rootfs/*|$rootfsCanon|$rootfsCanon/*|" +
-                "$staging|$staging/*|$stagingCanon|$stagingCanon/*|" +
-                "$backup|$backup/*|$backupCanon|$backupCanon/*) return 0 ;; " +
-                "esac; done < /proc/self/mountinfo; return 1; }; "
+        val mountCheckFn = proot.verifyCleanMountStateScript(listOf(proot.rootfs, stagingDir, backupDir))
         val keepHome =
             if (restoreHome) {
                 ""

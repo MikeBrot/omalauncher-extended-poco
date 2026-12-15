@@ -306,4 +306,8 @@
     <string name="linux_host_bridge_open">most hosta: otwarty</string>
     <string name="host_bridge_confirm_title">zezwolić na akcję hosta linux?</string>
     <string name="host_bridge_confirm_allow">zezwól</string>
+    <string name="linux_storage_shared">pamięć: wspólna</string>
+    <string name="linux_storage_ro">pamięć: tylko odczyt</string>
+    <string name="linux_storage_rw">pamięć: odczyt/zapis</string>
+    <string name="linux_storage_off">pamięć: wył.</string>
 </resources>

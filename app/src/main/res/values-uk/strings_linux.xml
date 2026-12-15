@@ -251,4 +251,8 @@
     <string name="linux_host_bridge_open">міст хоста: відкрито</string>
     <string name="host_bridge_confirm_title">дозволити дію linux на хості?</string>
     <string name="host_bridge_confirm_allow">дозволити</string>
+    <string name="linux_storage_shared">сховище: спільне</string>
+    <string name="linux_storage_ro">сховище: лише читання</string>
+    <string name="linux_storage_rw">сховище: читання/запис</string>
+    <string name="linux_storage_off">сховище: вимк</string>
 </resources>

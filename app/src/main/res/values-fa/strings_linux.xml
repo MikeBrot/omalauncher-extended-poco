@@ -296,4 +296,8 @@
     <string name="linux_host_bridge_open">پل میزبان: باز</string>
     <string name="host_bridge_confirm_title">اجازه اقدام لینوکس روی دستگاه داده شود؟</string>
     <string name="host_bridge_confirm_allow">اجازه</string>
+    <string name="linux_storage_shared">حافظه: اشتراکی</string>
+    <string name="linux_storage_ro">حافظه: فقط خواندنی</string>
+    <string name="linux_storage_rw">حافظه: خواندن و نوشتن</string>
+    <string name="linux_storage_off">حافظه: خاموش</string>
 </resources>

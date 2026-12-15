@@ -316,4 +316,8 @@
     <string name="linux_host_bridge_open">جسر المضيف: مفتوح</string>
     <string name="host_bridge_confirm_title">السماح بإجراء المضيف من لينكس؟</string>
     <string name="host_bridge_confirm_allow">سماح</string>
+    <string name="linux_storage_shared">التخزين: مشترك</string>
+    <string name="linux_storage_ro">التخزين: قراءة فقط</string>
+    <string name="linux_storage_rw">التخزين: قراءة وكتابة</string>
+    <string name="linux_storage_off">التخزين: إيقاف</string>
 </resources>

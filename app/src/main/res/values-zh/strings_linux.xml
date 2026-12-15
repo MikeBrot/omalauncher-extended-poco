@@ -237,4 +237,8 @@
     <string name="linux_host_bridge_open">宿主桥接：开放</string>
     <string name="host_bridge_confirm_title">允许来自 Linux 的宿主操作？</string>
     <string name="host_bridge_confirm_allow">允许</string>
+    <string name="linux_storage_shared">存储：共享</string>
+    <string name="linux_storage_ro">存储：只读</string>
+    <string name="linux_storage_rw">存储：读写</string>
+    <string name="linux_storage_off">存储：关</string>
 </resources>

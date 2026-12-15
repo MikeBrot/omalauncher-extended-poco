@@ -154,7 +154,7 @@ class Runtime(
         agents.release = { agent -> voiceSession.isInitialized() && voice.release(agent.bin) }
     }
     val snapshots = dev.omalauncher.linux.Snapshots(context, proot, style)
-    val updates = SystemUpdates(proot, pacman, agents, snapshots::beforeUpdate)
+    val updates = SystemUpdates(proot, pacman, agents, ::snapshotBeforeUpdate)
 
     val launcherUpdates = LauncherUpdates(context)
 
@@ -259,6 +259,7 @@ class Runtime(
 
     init {
         proot.stopped = linuxStopped
+        proot.storageMode = style.style[Style.LINUX_STORAGE_MODE]
         // Saved, so removing Linux later doesn't bring the first-run screen back.
         if (launcherReady) prefs.edit { putBoolean(SETUP_DONE, true) }
         // Android's share sheet lists Linux only while it's installed; ShareInActivity's alias starts off
@@ -290,6 +291,11 @@ class Runtime(
         }
         scope.launch {
             snapshotFlow { style.style.effectiveUserMode() }.drop(1).collect { desktop.syncUserMode(it) }
+        }
+        scope.launch {
+            snapshotFlow { style.style[Style.LINUX_STORAGE_MODE] }.drop(1).collect { mode ->
+                withContext(Dispatchers.IO) { proot.syncStorageMode(mode) }
+            }
         }
         keyboard.imeBridge = imeBridge
         keyboard.isDesktopFocused = { desktop.window != null && wm.focused === desktop.window }
@@ -482,6 +488,50 @@ class Runtime(
             }
     }
 
+    fun takeSnapshot() {
+        if (!bootstrap.isInstalled || snapshots.busy || linuxRestarting) return
+        if (!proot.ksuActive) {
+            snapshots.takeNow()
+            return
+        }
+        val wasRunning = !linuxStopped
+        linuxRestarting = true
+        val before = linuxJob
+        linuxJob =
+            scope.launch {
+                try {
+                    before?.join()
+                    pacman.lock.withLock {
+                        if (linux) shutdownLinuxServices() else withContext(Dispatchers.IO) { proot.stop() }
+                        snapshots.takeNowSync()
+                    }
+                    if (wasRunning) {
+                        withContext(Dispatchers.IO) { proot.ensureChrootScript() }
+                        proot.stopped = false
+                        withService { bootstrap.run() }
+                    }
+                } finally {
+                    linuxRestarting = false
+                }
+            }
+    }
+
+    private suspend fun snapshotBeforeUpdate(publish: (JobState) -> Unit) {
+        if (!style.style[Style.SNAPSHOT_BEFORE_UPDATE]) return
+        val quiesced = proot.ksuActive
+        if (quiesced) {
+            if (linux) shutdownLinuxServices() else withContext(Dispatchers.IO) { proot.stop() }
+        }
+        try {
+            snapshots.beforeUpdate(publish)
+        } finally {
+            if (quiesced) {
+                withContext(Dispatchers.IO) { proot.ensureChrootScript() }
+                proot.stopped = false
+            }
+        }
+    }
+
     fun restoreSnapshot(
         id: String,
         includeHome: Boolean,
@@ -593,6 +643,7 @@ class Runtime(
         scope.launch { refreshApps() }
         themes.renderGuest()
         withContext(Dispatchers.IO) {
+            proot.storageMode = style.style[Style.LINUX_STORAGE_MODE]
             provisioner.sync()
             desktop.syncUserMode(style.style.effectiveUserMode())
             mcpBridge.registerAgents()
@@ -628,6 +679,9 @@ class Runtime(
     fun updateSystem() {
         scope.launch {
             updates.updateAll()
+            if (!linux && !linuxStopped && bootstrap.isInstalled) {
+                withService { bootstrap.run() }
+            }
             refreshApps()
         }
     }

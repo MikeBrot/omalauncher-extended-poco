@@ -246,4 +246,8 @@
     <string name="linux_host_bridge_open">pont hôte : ouvert</string>
     <string name="host_bridge_confirm_title">autoriser l\'action linux sur l\'hôte ?</string>
     <string name="host_bridge_confirm_allow">autoriser</string>
+    <string name="linux_storage_shared">stockage : partagé</string>
+    <string name="linux_storage_ro">stockage : lecture seule</string>
+    <string name="linux_storage_rw">stockage : lecture/écriture</string>
+    <string name="linux_storage_off">stockage : non</string>
 </resources>

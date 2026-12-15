@@ -336,6 +336,28 @@ private fun KsuChrootRow(runtime: Runtime) {
                     "root-only" -> Palette.green
                     else -> Palette.accent
                 }
+            val storageMode = runtime.style.style[Style.LINUX_STORAGE_MODE]
+            val nextStorageMode =
+                when (storageMode) {
+                    "shared" -> "ro"
+                    "ro" -> "rw"
+                    "rw" -> "off"
+                    else -> "shared"
+                }
+            val storageModeLabel =
+                when (storageMode) {
+                    "ro" -> R.string.linux_storage_ro
+                    "rw" -> R.string.linux_storage_rw
+                    "off" -> R.string.linux_storage_off
+                    else -> R.string.linux_storage_shared
+                }
+            val storageModeColor =
+                when (storageMode) {
+                    "rw" -> Palette.red
+                    "ro" -> Palette.accent
+                    "off" -> Palette.muted
+                    else -> Palette.green
+                }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 BracketAction(
                     stringResource(userModeLabel),
@@ -350,6 +372,13 @@ private fun KsuChrootRow(runtime: Runtime) {
                     Modifier.passesKeys(),
                 ) {
                     runtime.style.update { it.with(Style.LINUX_HOST_BRIDGE_POLICY, nextBridgePolicy) }
+                }
+                BracketAction(
+                    stringResource(storageModeLabel),
+                    storageModeColor,
+                    Modifier.passesKeys(),
+                ) {
+                    runtime.style.update { it.with(Style.LINUX_STORAGE_MODE, nextStorageMode) }
                 }
             }
         }

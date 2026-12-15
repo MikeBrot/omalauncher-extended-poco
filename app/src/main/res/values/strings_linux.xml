@@ -372,4 +372,8 @@
     <string name="link_paused">paused. no device reaches this one and it follows none until you resume.</string>
     <string name="link_activity">activity</string>
     <string name="link_activity_none">nothing yet</string>
+    <string name="linux_storage_shared">storage: shared</string>
+    <string name="linux_storage_ro">storage: ro</string>
+    <string name="linux_storage_rw">storage: rw</string>
+    <string name="linux_storage_off">storage: off</string>
 </resources>
