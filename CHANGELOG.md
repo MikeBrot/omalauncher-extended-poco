@@ -4,6 +4,17 @@ The most important changes in each release. The Play Store notes for a release
 are in `fastlane/metadata/android/en-US/changelogs/<versionCode>.txt`.
 Dates are when the build was uploaded to Play.
 
+## 1.20.0-ext.3 (versionCode 75) – 2026-12-15
+
+- **Private chroot mount namespace (`enter_chroot.sh`, `Proot.kt`):**
+  - Isolated KernelSU chroot bind mounts inside a private `rslave` mount namespace anchored by a lightweight holder process (`ns-holder.info`, joined via `nsenter`), keeping PID 1 free of chroot mounts so uninstalling the launcher or clearing app data cannot traverse `/sdcard` bind mounts into `/data/media/0`.
+  - Added fail-closed mount guards verifying namespace isolation and non-shared propagation before host bind mounts, plus a watchdog that stops guest processes and lets the kernel free the private namespace if the app data directory is removed.
+- **Configurable Android storage access (`linux.storage-mode`):**
+  - Added `linux.storage-mode` in `style.toml` and Settings › Linux › KernelSU with `"shared"` (default, `/sdcard/Omalauncher` only), `"ro"` (full storage read-only, verified fail-closed), `"rw"` (full storage read-write), and `"off"` (no storage mounted).
+- **Snapshots, `android-su` & docs (`Snapshots.kt`, `Runtime.kt`, `android-su.sh`, `README.md`):**
+  - Quiesced the KernelSU chroot around root snapshots, verified zero PID 1 mounts and zero live private-namespace processes before create/restore, and required Arch GNU `tar --one-file-system`.
+  - Updated `android-su` to enter PID 1's mount namespace via `nsenter -t 1 -m`, added namespace/mount checks to `omalauncher root diag`, and cleaned up `README.md` and `docs/`.
+
 ## 1.20.0-ext.2 (versionCode 74) – 2026-12-12
 
 - **KernelSU `/root` ownership & `mise` setup `EACCES` fix (`enter_chroot.sh`, `oma-term`, `KernelSu.kt`, `Proot.kt`, `Bootstrap.kt`, `ManagedFiles.kt`):**
