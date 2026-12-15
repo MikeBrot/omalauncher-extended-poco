@@ -30,6 +30,7 @@ import dev.omalauncher.linux.TERMINAL_COMMAND
 import dev.omalauncher.linux.VOICE_COMMAND
 import dev.omalauncher.linux.Gpu
 import dev.omalauncher.linux.ImeBridge
+import dev.omalauncher.linux.JobState
 import dev.omalauncher.linux.LinuxApp
 import dev.omalauncher.linux.LinuxDns
 import dev.omalauncher.linux.LinuxState

@@ -118,6 +118,8 @@ class Proot(
 
     private val storageBinds = if (PhoneStorage.supported()) listOf(PhoneStorage.GUEST to PhoneStorage.root) else emptyList()
 
+    private val binds = fixedBinds + storageBinds
+
     private fun activeStorageBinds(): List<Pair<String, File>> {
         if (!ksuActive) return storageBinds
         if (!PhoneStorage.supported()) return emptyList()
