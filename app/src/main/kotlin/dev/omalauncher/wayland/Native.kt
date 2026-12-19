@@ -14,6 +14,10 @@ object Native {
 
     @JvmStatic external fun accept(fd: Int): Int
 
+    @JvmStatic external fun peerUid(fd: Int): Int
+
+    @JvmStatic external fun setSocketTimeout(fd: Int, millis: Int): Int
+
     @JvmStatic external fun recv(fd: Int, buf: ByteBuffer, off: Int, fds: IntArray): Int
 
     @JvmStatic external fun send(fd: Int, buf: ByteBuffer, len: Int, fds: IntArray, nfds: Int): Int

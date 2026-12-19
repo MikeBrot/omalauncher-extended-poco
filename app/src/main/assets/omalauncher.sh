@@ -222,6 +222,7 @@ if [ ! -S "$sock" ] && [ ! -d "$inbox" ]; then
 fi
 
 if [ -S "$sock" ] && command -v python3 >/dev/null 2>&1; then
+  rc=0
   reply=$(OMALAUNCHER_SOCK="$sock" python3 -B - "$@" <<'PY'
 import os, socket, struct, sys
 sock_path = os.environ["OMALAUNCHER_SOCK"]
@@ -229,7 +230,10 @@ payload = "".join(a + "\0" for a in sys.argv[1:]).encode("utf-8")
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.settimeout(125.0)
 try:
-    s.connect(sock_path)
+    try:
+        s.connect(sock_path)
+    except OSError:
+        sys.exit(5)
     s.sendall(struct.pack("<I", len(payload)) + payload)
     s.shutdown(socket.SHUT_WR)
     chunks = []
@@ -247,22 +251,24 @@ except OSError:
 finally:
     s.close()
 PY
-  ) || {
+  ) || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    reply=${reply%$'\n'}
+    case ${reply%%$'\n'*} in
+      ok)
+        [ "$reply" = ok ] || printf '%s\n' "${reply#*$'\n'}"
+        exit 0
+        ;;
+      usage:*) code=2 ;;
+      denied:*) code=3 ;;
+      *) code=1 ;;
+    esac
+    echo "omalauncher: ${reply#*: }" >&2
+    exit $code
+  elif [ "$rc" -ne 5 ] || [ ! -d "$inbox" ]; then
     echo "omalauncher: the launcher didn't answer; is it running?" >&2
     exit 4
-  }
-  reply=${reply%$'\n'}
-  case ${reply%%$'\n'*} in
-    ok)
-      [ "$reply" = ok ] || printf '%s\n' "${reply#*$'\n'}"
-      exit 0
-      ;;
-    usage:*) code=2 ;;
-    denied:*) code=3 ;;
-    *) code=1 ;;
-  esac
-  echo "omalauncher: ${reply#*: }" >&2
-  exit $code
+  fi
 fi
 
 # bash's own sleep and rm, where it has them, rather than starting them as

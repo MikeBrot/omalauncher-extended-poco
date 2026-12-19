@@ -353,4 +353,32 @@ class KernelSuTest {
             assertEquals(check.inputStream.bufferedReader().readText(), 0, check.exitValue())
         }
     }
+
+    @Test
+    fun enterChrootMountinfoReadersGuardIfsAndTmpfilesPreservesRootOwner() {
+        val lines = File("src/main/assets/enter_chroot.sh").readLines()
+        val stack = ArrayDeque<String>()
+        var checkedLoops = 0
+        for ((idx, line) in lines.withIndex()) {
+            val trimmed = line.trim()
+            if (trimmed.startsWith("while ")) {
+                stack.addLast(trimmed)
+            } else if (trimmed.startsWith("done") && stack.isNotEmpty()) {
+                val opener = stack.removeLast()
+                if (trimmed.contains("/proc/self/mountinfo")) {
+                    checkedLoops++
+                    assertTrue(
+                        "enter_chroot.sh:${idx + 1} mountinfo loop missing IFS= on '$opener'",
+                        opener.contains("IFS="),
+                    )
+                }
+            }
+        }
+        assertTrue("expected mountinfo loops in enter_chroot.sh", checkedLoops >= 6)
+        val scriptText = lines.joinToString("\n")
+        assertTrue(scriptText.contains("while IFS= read -r pair; do"))
+        assertFalse(scriptText.contains("old_ifs=\$IFS\n    IFS='\n'\n    for pair in \$DATA_BINDS"))
+        assertTrue(Proot.TMPFILES_PROVISION_CONF.contains("d- /root :0700 :root :root -"))
+        assertTrue(Proot.TMPFILES_PROVISION_CONF.contains("d- /root/.ssh :0700 :root :root -"))
+    }
 }

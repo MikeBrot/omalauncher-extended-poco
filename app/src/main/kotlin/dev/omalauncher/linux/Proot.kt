@@ -256,6 +256,7 @@ class Proot(
             Managed.asset(context, "user/oma-chromium", File(rootfs, "usr/local/bin/oma-chromium"), Policy.Owned, executable = true),
             Managed.asset(context, "user/90-oma-chrome-sandbox.hook", File(rootfs, "etc/pacman.d/hooks/90-oma-chrome-sandbox.hook"), Policy.Owned),
             Managed.asset(context, "user/sudo", File(rootfs, "usr/local/bin/sudo"), Policy.Owned, executable = true),
+            Managed.text(File(rootfs, "etc/tmpfiles.d/provision.conf"), Policy.Owned) { TMPFILES_PROVISION_CONF },
         ) +
             if (fastLaneSource.isFile) listOf(Managed(fastLane, Policy.Owned) { fastLaneSource.readBytes() }) else emptyList()
 
@@ -514,6 +515,11 @@ class Proot(
         private const val FAST_LANE = "/usr/local/lib/libfastpath.so"
 
         private const val GUEST_CJK_FONT = "/usr/share/fonts/android/NotoSansCJK-Regular.ttc"
+
+        internal const val TMPFILES_PROVISION_CONF =
+            "# Managed by Omalauncher: preserve app UID ownership on /root.\n" +
+                "d- /root :0700 :root :root -\n" +
+                "d- /root/.ssh :0700 :root :root -\n"
 
         internal fun verifyCleanMountStateScript(
             targetPaths: List<String>,

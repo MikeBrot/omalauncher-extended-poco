@@ -247,6 +247,13 @@ class AgentStore(
 
     @WorkerThread
     fun load() {
+        if (proot.home.exists() && (!proot.home.canExecute() || !proot.home.canRead() || (shims.exists() && !shims.canExecute()))) {
+            proot.ensureHostAccess(proot.home, shims)
+        }
+        if (proot.home.isDirectory && !proot.home.canExecute()) {
+            Log.w("agents", "root home unreadable; keeping ${installed.size} installed agents")
+            return
+        }
         preferred = runCatching { preferredFile.readText().trim() }.getOrNull()
         refresh()
     }

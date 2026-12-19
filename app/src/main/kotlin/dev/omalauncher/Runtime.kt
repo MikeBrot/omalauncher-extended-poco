@@ -645,13 +645,13 @@ class Runtime(
         themes.renderGuest()
         withContext(Dispatchers.IO) {
             proot.storageMode = style.style[Style.LINUX_STORAGE_MODE]
+            agents.load()
             provisioner.sync()
             desktop.syncUserMode(style.style.effectiveUserMode())
             mcpBridge.registerAgents()
             audio.start()
             sessionBus.start()
             synchronized(server) { server.input.setKeymap(proot.keymap.path) }
-            agents.load()
         }
         widgets.linuxChanged(true)
         agentStatus.linuxChanged(true)
@@ -682,6 +682,11 @@ class Runtime(
             updates.updateAll()
             if (!linux && !linuxStopped && bootstrap.isInstalled) {
                 withService { bootstrap.run() }
+            } else if (linux) {
+                withContext(Dispatchers.IO) {
+                    agents.load()
+                    syncGuest()
+                }
             }
             refreshApps()
         }

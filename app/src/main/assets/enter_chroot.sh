@@ -10,7 +10,11 @@ if [ "$RAW_ROOTFS" = "--ns-holder" ]; then
   shift 2 2>/dev/null || exit 1
   RAW_ROOTFS=${1:-}
 fi
-ROOTFS=$(realpath "$RAW_ROOTFS" 2>/dev/null || printf '%s' "$RAW_ROOTFS")
+if [ "${OMALAUNCHER_IN_NS:-0}" = "1" ] && [ -n "${OMALAUNCHER_ROOTFS_REAL:-}" ]; then
+  ROOTFS=$OMALAUNCHER_ROOTFS_REAL
+else
+  ROOTFS=$(realpath "$RAW_ROOTFS" 2>/dev/null || printf '%s' "$RAW_ROOTFS")
+fi
 TMP_DIR=${2:-}
 RUNTIME_DIR=${3:-}
 APP_GID=${4:-0}
@@ -24,6 +28,10 @@ HOST_SYS_DIR=${OMALAUNCHER_HOST_SYS_DIR:-/sys}
 OVERRIDE_GUEST="/usr/local/share/omalauncher/vulkan-override/icd.json"
 OVERRIDE_LIB=""
 RESOLVED_GRAPHICS_ENV=""
+APP_MCS_CTX=""
+APP_MCS_CHECKED=0
+NL='
+'
 
 STATE_DIR=${OMALAUNCHER_CHROOT_STATE_DIR:-}
 if [ -z "$STATE_DIR" ]; then
@@ -34,6 +42,16 @@ if [ -z "$STATE_DIR" ]; then
 fi
 HOLDER_INFO="$STATE_DIR/ns-holder.info"
 
+detect_app_ctx() {
+  [ "$APP_MCS_CHECKED" = "1" ] && return 0
+  APP_MCS_CHECKED=1
+  APP_MCS_CTX=""
+  _ctx=$(stat -c %C "$RUNTIME_DIR" 2>/dev/null || stat -c %C "$TMP_DIR" 2>/dev/null || true)
+  case "$_ctx" in
+    u:object_r:app_data_file:s0:c*) APP_MCS_CTX=$_ctx ;;
+  esac
+}
+
 ensure_state_dir() {
   [ -n "$STATE_DIR" ] || return 0
   mkdir -p "$STATE_DIR" 2>/dev/null || true
@@ -41,6 +59,8 @@ ensure_state_dir() {
     chown "$APP_GID:$APP_GID" "$STATE_DIR" 2>/dev/null || true
   fi
   chmod 700 "$STATE_DIR" 2>/dev/null || true
+  detect_app_ctx
+  [ -n "$APP_MCS_CTX" ] && chcon -h "$APP_MCS_CTX" "$STATE_DIR" 2>/dev/null || true
 }
 
 LOG_FILE="$STATE_DIR/chroot-err.log"
@@ -53,12 +73,14 @@ log_err() {
     chown "$APP_GID:$APP_GID" "$LOG_FILE" 2>/dev/null || true
   fi
   chmod 600 "$LOG_FILE" 2>/dev/null || true
+  detect_app_ctx
+  [ -n "$APP_MCS_CTX" ] && chcon -h "$APP_MCS_CTX" "$LOG_FILE" 2>/dev/null || true
 }
 
 is_mounted() {
   target=$1
   if [ -r /proc/self/mountinfo ]; then
-    while read -r _id _pid _dev _root mp _rest; do
+    while IFS=' ' read -r _id _pid _dev _root mp _rest; do
       [ "$mp" = "$target" ] && return 0
     done </proc/self/mountinfo
     return 1
@@ -69,7 +91,7 @@ is_mounted() {
 is_private_dev_tmpfs() {
   target="$ROOTFS/dev"
   if [ -r /proc/self/mountinfo ]; then
-    while read -r _id _pid _dev _root mp _rest; do
+    while IFS=' ' read -r _id _pid _dev _root mp _rest; do
       if [ "$mp" = "$target" ]; then
         case "$_rest" in
           *' - tmpfs '*) return 0 ;;
@@ -86,7 +108,7 @@ is_mount_readonly() {
   [ -r /proc/self/mountinfo ] || return 1
   ro_found=1
   saw=0
-  while read -r _id _pid _dev _root mp opts _rest; do
+  while IFS=' ' read -r _id _pid _dev _root mp opts _rest; do
     if [ "$mp" = "$target" ]; then
       saw=1
       case ",$opts," in
@@ -98,7 +120,8 @@ is_mount_readonly() {
   [ "$saw" = "1" ] && [ "$ro_found" = "0" ]
 }
 
-read_proc_starttime() {
+read_proc_starttime_var() {
+  PROC_START=""
   stat_pid=$1
   [ -r "/proc/$stat_pid/stat" ] || return 1
   read -r stat_line <"/proc/$stat_pid/stat" 2>/dev/null || return 1
@@ -108,7 +131,12 @@ read_proc_starttime() {
   case "$st" in
     '' | *[!0-9]*) return 1 ;;
   esac
-  printf '%s\n' "$st"
+  PROC_START=$st
+}
+
+read_proc_starttime() {
+  read_proc_starttime_var "$1" || return 1
+  printf '%s\n' "$PROC_START"
 }
 
 arch_mount() {
@@ -128,8 +156,18 @@ make_rslave_root() {
 }
 
 verify_private_mount_ns() {
-  self_mnt=$(readlink /proc/self/ns/mnt 2>/dev/null || true)
-  init_mnt=$(readlink /proc/1/ns/mnt 2>/dev/null || true)
+  _mnts=$(readlink /proc/self/ns/mnt /proc/1/ns/mnt 2>/dev/null || true)
+  case "$_mnts" in
+    *"$NL"*)
+      self_mnt=${_mnts%%"$NL"*}
+      init_mnt=${_mnts#*"$NL"}
+      init_mnt=${init_mnt%%"$NL"*}
+      ;;
+    *)
+      self_mnt=""
+      init_mnt=""
+      ;;
+  esac
   case "$self_mnt:$init_mnt" in
     mnt:\[*\]\:mnt:\[*\]) ;;
     *)
@@ -149,7 +187,7 @@ verify_private_mount_ns() {
   raw_clean=${RAW_ROOTFS%/}
   root_clean=${ROOTFS%/}
   sd_clean="$root_clean/sdcard"
-  while read -r _id _pid _dev _root mp _opts rest; do
+  while IFS=' ' read -r _id _pid _dev _root mp _opts rest; do
     [ "$mp" = "/" ] && saw_root=1
     check_mp=0
     if [ "$mp" = "/" ] || [ "$mp" = "$sd_clean" ]; then
@@ -244,17 +282,31 @@ holder_is_valid() {
   esac
   [ "$HOLDER_PID" -gt 1 ] 2>/dev/null || return 1
   kill -0 "$HOLDER_PID" 2>/dev/null || return 1
-  cur_start=$(read_proc_starttime "$HOLDER_PID" 2>/dev/null || true)
-  [ -n "$cur_start" ] && [ "$cur_start" = "$HOLDER_START" ] || return 1
-  cur_mnt=$(readlink "/proc/$HOLDER_PID/ns/mnt" 2>/dev/null || true)
-  init_mnt=$(readlink /proc/1/ns/mnt 2>/dev/null || true)
+  read_proc_starttime_var "$HOLDER_PID" 2>/dev/null || return 1
+  [ -n "$PROC_START" ] && [ "$PROC_START" = "$HOLDER_START" ] || return 1
+  _mnts=$(readlink "/proc/$HOLDER_PID/ns/mnt" /proc/1/ns/mnt 2>/dev/null || true)
+  case "$_mnts" in
+    *"$NL"*)
+      cur_mnt=${_mnts%%"$NL"*}
+      init_mnt=${_mnts#*"$NL"}
+      init_mnt=${init_mnt%%"$NL"*}
+      ;;
+    *) return 1 ;;
+  esac
   case "$cur_mnt" in
     mnt:\[*\]) ;;
     *) return 1 ;;
   esac
   [ "$cur_mnt" = "$HOLDER_MNT" ] && [ "$cur_mnt" != "$init_mnt" ] || return 1
-  cur_r=$(stat -c '%d:%i' "$ROOTFS" 2>/dev/null || true)
-  cur_f=$(stat -c '%d:%i' "${ROOTFS%/*}" 2>/dev/null || true)
+  _inos=$(stat -c '%d:%i' "$ROOTFS" "${ROOTFS%/*}" 2>/dev/null || true)
+  case "$_inos" in
+    *"$NL"*)
+      cur_r=${_inos%%"$NL"*}
+      cur_f=${_inos#*"$NL"}
+      cur_f=${cur_f%%"$NL"*}
+      ;;
+    *) return 1 ;;
+  esac
   [ -n "$cur_r" ] && [ "$cur_r" = "$HOLDER_ROOTFS_INO" ] && [ "$cur_f" = "$HOLDER_FILES_INO" ]
 }
 
@@ -272,6 +324,8 @@ write_holder_info() {
     chown "$APP_GID:$APP_GID" "$tmp_info" 2>/dev/null || true
   fi
   chmod 600 "$tmp_info" 2>/dev/null || true
+  detect_app_ctx
+  [ -n "$APP_MCS_CTX" ] && chcon -h "$APP_MCS_CTX" "$tmp_info" 2>/dev/null || true
   mv -f "$tmp_info" "$HOLDER_INFO" 2>/dev/null || {
     rm -f "$tmp_info" 2>/dev/null || true
     return 1
@@ -283,7 +337,7 @@ cleanup_orphan_global_mounts() {
   r1=${ROOTFS%/}
   r2=${RAW_ROOTFS%/}
   has_global=0
-  while read -r _i _p _d _rt m _rs; do
+  while IFS=' ' read -r _i _p _d _rt m _rs; do
     case "$m" in
       "$r1" | "$r1"/*) has_global=1; break ;;
     esac
@@ -310,7 +364,7 @@ cleanup_orphan_global_mounts() {
   ' || true)
   [ -n "$busy_pid" ] && return 0
 
-  while read -r _i _p _d _rt m _rs; do
+  while IFS=' ' read -r _i _p _d _rt m _rs; do
     matched=0
     case "$m" in
       "$r1" | "$r1"/*) matched=1 ;;
@@ -321,20 +375,34 @@ cleanup_orphan_global_mounts() {
       esac
     fi
     [ "$matched" = "1" ] && printf '%06d %s\n' "${#m}" "$m"
-  done </proc/self/mountinfo | sort -r | while read -r _len mp; do
+  done </proc/self/mountinfo | sort -r | while IFS=' ' read -r _len mp; do
     umount "$mp" 2>/dev/null || true
   done
 }
 
-normalize_storage_mode() {
-  raw=$(printf '%s' "${OMALAUNCHER_STORAGE_MODE:-shared}" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')
+normalize_storage_mode_var() {
+  raw=${OMALAUNCHER_STORAGE_MODE:-shared}
   case "$raw" in
-    shared | rw | ro | off) printf '%s\n' "$raw" ;;
+    shared | SHARED) STORAGE_MODE_NORM="shared" ;;
+    rw | RW) STORAGE_MODE_NORM="rw" ;;
+    ro | RO) STORAGE_MODE_NORM="ro" ;;
+    off | OFF) STORAGE_MODE_NORM="off" ;;
     *)
-      log_err "storage guard: unknown storage mode '$raw'; defaulting to off"
-      printf 'off\n'
+      raw_lc=$(printf '%s' "$raw" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')
+      case "$raw_lc" in
+        shared | rw | ro | off) STORAGE_MODE_NORM=$raw_lc ;;
+        *)
+          log_err "storage guard: unknown storage mode '$raw_lc'; defaulting to off"
+          STORAGE_MODE_NORM="off"
+          ;;
+      esac
       ;;
   esac
+}
+
+normalize_storage_mode() {
+  normalize_storage_mode_var
+  printf '%s\n' "$STORAGE_MODE_NORM"
 }
 
 mount_storage() {
@@ -494,6 +562,11 @@ has_dev_node() {
 }
 
 ensure_gpu_dev_nodes() {
+  if [ -e "$ROOTFS/dev/.omalauncher-gpu-ready" ]; then
+    if [ -c "$ROOTFS/dev/mali0" ] || [ -c "$ROOTFS/dev/kgsl-3d0" ] || { [ ! -c "$HOST_DEV_DIR/mali0" ] && [ ! -c "$HOST_DEV_DIR/kgsl-3d0" ]; }; then
+      return 0
+    fi
+  fi
   is_private_dev_tmpfs || return 0
   has_gpu=0
   for n in mali0 kgsl-3d0; do
@@ -514,6 +587,7 @@ ensure_gpu_dev_nodes() {
       esac
     done
   fi
+  : >"$ROOTFS/dev/.omalauncher-gpu-ready" 2>/dev/null || true
 }
 
 is_mali_csf() {
@@ -657,11 +731,8 @@ ensure_root_home_perms() {
     '' | *[!0-9]*) ;;
     *) [ "$APP_GID" -gt 0 ] && owner_uid="$APP_GID" ;;
   esac
-  app_ctx=$(stat -c %C "$RUNTIME_DIR" 2>/dev/null || stat -c %C "$TMP_DIR" 2>/dev/null || true)
-  case "$app_ctx" in
-    u:object_r:app_data_file:s0:c*) ;;
-    *) app_ctx="" ;;
-  esac
+  detect_app_ctx
+  app_ctx=$APP_MCS_CTX
   if [ "$owner_uid" -gt 0 ]; then
     chown "$owner_uid:$owner_uid" "$ROOTFS/root" 2>/dev/null || true
     for rdir in "$ROOTFS/root/.config" "$ROOTFS/root/.config/mise"; do
@@ -689,6 +760,11 @@ ensure_shared_config() {
   esac
   chown "${owner_uid}:961" "$SHARED_DIR" 2>/dev/null || true
   chmod 2775 "$SHARED_DIR" 2>/dev/null || true
+  detect_app_ctx
+  [ -n "$APP_MCS_CTX" ] && chcon -h "$APP_MCS_CTX" "$SHARED_DIR" 2>/dev/null || true
+  if [ -e "$SHARED_DIR/agent" ] || [ -L "$SHARED_DIR/agent" ]; then
+    [ -n "$APP_MCS_CTX" ] && chcon -h "$APP_MCS_CTX" "$SHARED_DIR/agent" 2>/dev/null || true
+  fi
   ROOT_CFG="$ROOTFS/root/.config/omalauncher"
   if [ -d "$ROOT_CFG" ] && [ ! -L "$ROOT_CFG" ]; then
     for item in "$ROOT_CFG"/* "$ROOT_CFG"/.[!.]*; do
@@ -701,7 +777,7 @@ ensure_shared_config() {
     done
     has_cfg_mount=0
     if [ -r /proc/self/mountinfo ]; then
-      while read -r _i _p _d _rt mp _rs; do
+      while IFS=' ' read -r _i _p _d _rt mp _rs; do
         case "$mp" in
           "$ROOT_CFG" | "$ROOT_CFG"/*)
             has_cfg_mount=1
@@ -717,11 +793,13 @@ ensure_shared_config() {
   elif [ ! -L "$ROOT_CFG" ]; then
     ln -sfn ../../var/lib/omalauncher/config "$ROOT_CFG" 2>/dev/null || true
   fi
+  [ -n "$APP_MCS_CTX" ] && chcon -h "$APP_MCS_CTX" "$ROOT_CFG" 2>/dev/null || true
   if [ ! -L "$ROOTFS/home/alarm/.config/omalauncher" ]; then
     rm -rf "$ROOTFS/home/alarm/.config/omalauncher" 2>/dev/null || true
     ln -sfn ../../../var/lib/omalauncher/config "$ROOTFS/home/alarm/.config/omalauncher" 2>/dev/null || true
     chown -h 961:961 "$ROOTFS/home/alarm/.config/omalauncher" 2>/dev/null || true
   fi
+  [ -n "$APP_MCS_CTX" ] && chcon -h "$APP_MCS_CTX" "$ROOTFS/home/alarm/.config/omalauncher" 2>/dev/null || true
   ensure_root_home_perms
   chown 961:961 "$ROOTFS/home/alarm" "$ROOTFS/home/alarm/.config" 2>/dev/null || true
 }
@@ -858,11 +936,9 @@ setup_mounts() {
 
   ensure_shared_config
 
+  data_binds_ok=1
   if [ -n "$DATA_BINDS" ]; then
-    old_ifs=$IFS
-    IFS='
-'
-    for pair in $DATA_BINDS; do
+    while IFS= read -r pair; do
       [ -n "$pair" ] || continue
       host_path=${pair%%:*}
       guest_path=${pair#*:}
@@ -872,9 +948,13 @@ setup_mounts() {
           guest_path="/var/lib/omalauncher/config/${guest_path#/root/.config/omalauncher/}"
           ;;
       esac
-      bind_dir "$host_path" "$ROOTFS$guest_path" 1 || true
-    done
-    IFS=$old_ifs
+      bind_dir "$host_path" "$ROOTFS$guest_path" 1 || data_binds_ok=0
+    done <<EOF
+$DATA_BINDS
+EOF
+  fi
+  if [ "$data_binds_ok" = "1" ]; then
+    : >"$ROOTFS/dev/.omalauncher-data-binds-v1" 2>/dev/null || true
   fi
 
   # proot --link2symlink stores targets under $ROOTFS/var/lib/proot/l2s; mirror that path inside chroot.
@@ -932,14 +1012,13 @@ ensure_selinux_mcs() {
         find "$ROOTFS" -xdev -user root -exec chcon -h "$APP_CTX" {} + 2>/dev/null || true
         chcon -Rh "$APP_CTX" "$TMP_DIR" "$RUNTIME_DIR" 2>/dev/null || true
         if [ -n "$DATA_BINDS" ]; then
-          old_ifs=$IFS
-          IFS='
-'
-          for pair in $DATA_BINDS; do
+          while IFS= read -r pair; do
+            [ -n "$pair" ] || continue
             host_path=${pair%%:*}
             [ -d "$host_path" ] && chcon -Rh "$APP_CTX" "$host_path" 2>/dev/null || true
-          done
-          IFS=$old_ifs
+          done <<EOF
+$DATA_BINDS
+EOF
         fi
         mkdir -p "$ROOTFS/var/lib" 2>/dev/null || true
         printf '%s\n' "$APP_CTX" >"$ROOTFS/var/lib/omalauncher-mcs" 2>/dev/null || true
@@ -1149,6 +1228,7 @@ if [ "${OMALAUNCHER_IN_NS:-0}" != "1" ]; then
   fi
 
   export OMALAUNCHER_IN_NS=1
+  export OMALAUNCHER_ROOTFS_REAL="$ROOTFS"
   exec "$NSENTER_BIN" -t "$HOLDER_PID" -m -- /system/bin/sh "$0" "$@"
 fi
 
@@ -1158,9 +1238,11 @@ if [ ! -e "$ROOTFS/dev/.omalauncher-ready" ] || [ ! -e "$ROOTFS/proc/self" ]; th
   setup_mounts || exit 1
 else
   ensure_gpu_dev_nodes
-  desired_storage=$(normalize_storage_mode)
-  cur_storage=$(cat "$ROOTFS/dev/.omalauncher-storage-mode" 2>/dev/null || true)
-  if [ "$cur_storage" != "$desired_storage" ] || { [ "$desired_storage" != "off" ] && ! is_mounted "$ROOTFS/sdcard"; }; then
+  normalize_storage_mode_var
+  desired_storage=$STORAGE_MODE_NORM
+  cur_storage=""
+  [ -r "$ROOTFS/dev/.omalauncher-storage-mode" ] && IFS= read -r cur_storage <"$ROOTFS/dev/.omalauncher-storage-mode" 2>/dev/null || true
+  if [ "$cur_storage" != "$desired_storage" ]; then
     ensure_state_dir
     if command -v flock >/dev/null 2>&1; then
       (
@@ -1171,26 +1253,26 @@ else
       mount_storage || exit 1
     fi
   fi
-  if ! is_mounted "$ROOTFS/var/lib/omalauncher/config/widgets" && [ -n "$DATA_BINDS" ]; then
-    case "$DATA_BINDS" in
-      */root/.config/omalauncher/*)
-        ensure_shared_config
-        old_ifs=$IFS
-        IFS='
-'
-        for pair in $DATA_BINDS; do
-          [ -n "$pair" ] || continue
-          host_path=${pair%%:*}
-          guest_path=${pair#*:}
-          case "$guest_path" in
-            /root/.config/omalauncher/*)
-              bind_dir "$host_path" "$ROOTFS/var/lib/omalauncher/config/${guest_path#/root/.config/omalauncher/}" 1 || true
-              ;;
-          esac
-        done
-        IFS=$old_ifs
-        ;;
-    esac
+  if [ -n "$DATA_BINDS" ] && [ ! -e "$ROOTFS/dev/.omalauncher-data-binds-v1" ]; then
+    ensure_shared_config
+    data_binds_ok=1
+    while IFS= read -r pair; do
+      [ -n "$pair" ] || continue
+      host_path=${pair%%:*}
+      guest_path=${pair#*:}
+      [ -n "$host_path" ] && [ -n "$guest_path" ] || continue
+      case "$guest_path" in
+        /root/.config/omalauncher/*)
+          guest_path="/var/lib/omalauncher/config/${guest_path#/root/.config/omalauncher/}"
+          ;;
+      esac
+      bind_dir "$host_path" "$ROOTFS$guest_path" 1 || data_binds_ok=0
+    done <<EOF
+$DATA_BINDS
+EOF
+    if [ "$data_binds_ok" = "1" ]; then
+      : >"$ROOTFS/dev/.omalauncher-data-binds-v1" 2>/dev/null || true
+    fi
   fi
 fi
 
@@ -1303,77 +1385,124 @@ if [ "${OMALAUNCHER_RUN_AS_ALARM:-0}" = "1" ]; then
   fi
   USER_NAME="alarm"
   GUEST_HOME="/home/alarm"
-  ensure_guest_ids
-  ensure_shared_config
-  if [ -r "$ROOTFS/etc/group" ]; then
-    wheel_gid=$(awk -F: '$1 == "wheel" { print $3; exit }' "$ROOTFS/etc/group" 2>/dev/null || true)
-    case "$wheel_gid" in
-      '' | *[!0-9]*) ;;
-      *) ALARM_GROUPS="$ALARM_GROUPS,$wheel_gid" ;;
-    esac
-  fi
   GUEST_XDG_RUNTIME_DIR="/run/user/$ALARM_UID"
   ALARM_RUN="$ROOTFS$GUEST_XDG_RUNTIME_DIR"
-  mkdir -p "$ALARM_RUN" "$ROOTFS/home/alarm/.config" "$ROOTFS/home/alarm/.local/share/pki" "$ROOTFS/home/alarm/.cache" "$ROOTFS/home/alarm/Downloads" 2>/dev/null || true
-  chown "$ALARM_UID:$ALARM_GID" "$ALARM_RUN" "$ROOTFS/home/alarm" "$ROOTFS/home/alarm/.config" "$ROOTFS/home/alarm/.local" "$ROOTFS/home/alarm/.local/share" "$ROOTFS/home/alarm/.local/share/pki" "$ROOTFS/home/alarm/.cache" "$ROOTFS/home/alarm/Downloads" 2>/dev/null || true
-  chmod 700 "$ALARM_RUN" 2>/dev/null || true
-  for s in "$ROOTFS"/run/user/0/wayland-* "$ROOTFS"/run/user/0/pipewire-* "$ROOTFS"/run/user/0/bus "$ROOTFS"/run/user/0/sway-ipc.*.sock "$ROOTFS"/run/user/0/phone.sock; do
-    case "$s" in
-      *.lock) continue ;;
-    esac
-    if [ -S "$s" ]; then
-      s_base=${s##*/}
-      ln -sfn "/run/user/0/$s_base" "$ALARM_RUN/$s_base" 2>/dev/null || true
-      chown -h "$ALARM_UID:$ALARM_GID" "$ALARM_RUN/$s_base" 2>/dev/null || true
-    fi
-  done
-  if [ -S "$ROOTFS/run/user/0/pulse/native" ]; then
-    mkdir -p "$ALARM_RUN/pulse" 2>/dev/null || true
-    chown "$ALARM_UID:$ALARM_GID" "$ALARM_RUN/pulse" 2>/dev/null || true
-    chmod 700 "$ALARM_RUN/pulse" 2>/dev/null || true
-    ln -sfn /run/user/0/pulse/native "$ALARM_RUN/pulse/native" 2>/dev/null || true
-    chown -h "$ALARM_UID:$ALARM_GID" "$ALARM_RUN/pulse/native" 2>/dev/null || true
-  fi
-  if [ -x "$ROOTFS/usr/bin/setfacl" ]; then
-    "$CHROOT_BIN" "$ROOTFS" /bin/sh -c '
-      auid=$1
-      for d in /run/user /run/user/0 /run/user/0/pulse; do
-        [ -e "$d" ] && /usr/bin/setfacl -m "u:${auid}:x" "$d" 2>/dev/null || true
-      done
-      [ -d /run/user/0/agent-status-replies ] && /usr/bin/setfacl -m "u:${auid}:rx" /run/user/0/agent-status-replies 2>/dev/null || true
-      for s in /run/user/0/wayland-* /run/user/0/pipewire-* /run/user/0/bus /run/user/0/sway-ipc.*.sock /run/user/0/phone.sock /run/user/0/pulse/native; do
-        case "$s" in *.lock) continue ;; esac
-        [ -S "$s" ] && /usr/bin/setfacl -m "u:${auid}:rw" "$s" 2>/dev/null || true
-      done
-    ' _ "$ALARM_UID" 2>/dev/null || true
-  fi
-  if [ ! -e "$ROOTFS/dev/.omalauncher-uid-fixed-v7" ]; then
-    ensure_chrome_sandbox
-    ensure_root_home_perms
-    for d in "$ROOTFS/home/alarm" "$ROOTFS/home/alarm/.config" "$ROOTFS/home/alarm/.local" "$ROOTFS/home/alarm/.local/share" "$ROOTFS/home/alarm/.local/share/pki" "$ROOTFS/home/alarm/.cache" "$ROOTFS/home/alarm/Downloads"; do
-      [ -e "$d" ] && find "$d" -user 0 -exec chown -h "$ALARM_UID:$ALARM_GID" {} + 2>/dev/null || true
+  ALARM_STAMP="$ROOTFS/dev/.omalauncher-alarm-ready"
+  if [ -r "$ALARM_STAMP" ] && [ -d "$ALARM_RUN" ] && [ -e "$ROOTFS/dev/.omalauncher-uid-fixed-v7" ]; then
+    IFS= read -r _saved_groups <"$ALARM_STAMP" 2>/dev/null || _saved_groups=""
+    [ -n "$_saved_groups" ] && ALARM_GROUPS=$_saved_groups
+    need_sock_acl=0
+    for s in "$ROOTFS"/run/user/0/wayland-* "$ROOTFS"/run/user/0/pipewire-* "$ROOTFS"/run/user/0/bus "$ROOTFS"/run/user/0/sway-ipc.*.sock "$ROOTFS"/run/user/0/phone.sock; do
+      case "$s" in
+        *.lock) continue ;;
+      esac
+      if [ -S "$s" ]; then
+        s_base=${s##*/}
+        if [ ! -L "$ALARM_RUN/$s_base" ] || [ "$s" -nt "$ALARM_STAMP" ]; then
+          ln -sfn "/run/user/0/$s_base" "$ALARM_RUN/$s_base" 2>/dev/null || true
+          chown -h "$ALARM_UID:$ALARM_GID" "$ALARM_RUN/$s_base" 2>/dev/null || true
+          need_sock_acl=1
+        fi
+      fi
     done
+    if [ -S "$ROOTFS/run/user/0/pulse/native" ]; then
+      if [ ! -L "$ALARM_RUN/pulse/native" ] || [ "$ROOTFS/run/user/0/pulse/native" -nt "$ALARM_STAMP" ]; then
+        mkdir -p "$ALARM_RUN/pulse" 2>/dev/null || true
+        chown "$ALARM_UID:$ALARM_GID" "$ALARM_RUN/pulse" 2>/dev/null || true
+        chmod 700 "$ALARM_RUN/pulse" 2>/dev/null || true
+        ln -sfn /run/user/0/pulse/native "$ALARM_RUN/pulse/native" 2>/dev/null || true
+        chown -h "$ALARM_UID:$ALARM_GID" "$ALARM_RUN/pulse/native" 2>/dev/null || true
+        need_sock_acl=1
+      fi
+    fi
+    if [ "$need_sock_acl" = "1" ]; then
+      if [ -x "$ROOTFS/usr/bin/setfacl" ]; then
+        "$CHROOT_BIN" "$ROOTFS" /bin/sh -c '
+          auid=$1
+          for d in /run/user /run/user/0 /run/user/0/pulse; do
+            [ -e "$d" ] && /usr/bin/setfacl -m "u:${auid}:x" "$d" 2>/dev/null || true
+          done
+          [ -d /run/user/0/agent-status-replies ] && /usr/bin/setfacl -m "u:${auid}:rx" /run/user/0/agent-status-replies 2>/dev/null || true
+          for s in /run/user/0/wayland-* /run/user/0/pipewire-* /run/user/0/bus /run/user/0/sway-ipc.*.sock /run/user/0/phone.sock /run/user/0/pulse/native; do
+            case "$s" in *.lock) continue ;; esac
+            [ -S "$s" ] && /usr/bin/setfacl -m "u:${auid}:rw" "$s" 2>/dev/null || true
+          done
+        ' _ "$ALARM_UID" 2>/dev/null || true
+      fi
+      printf '%s\n' "$ALARM_GROUPS" >"$ALARM_STAMP" 2>/dev/null || true
+    fi
+  else
+    ensure_guest_ids
+    ensure_shared_config
+    if [ -r "$ROOTFS/etc/group" ]; then
+      wheel_gid=$(awk -F: '$1 == "wheel" { print $3; exit }' "$ROOTFS/etc/group" 2>/dev/null || true)
+      case "$wheel_gid" in
+        '' | *[!0-9]*) ;;
+        *) ALARM_GROUPS="$ALARM_GROUPS,$wheel_gid" ;;
+      esac
+    fi
+    mkdir -p "$ALARM_RUN" "$ROOTFS/home/alarm/.config" "$ROOTFS/home/alarm/.local/share/pki" "$ROOTFS/home/alarm/.cache" "$ROOTFS/home/alarm/Downloads" 2>/dev/null || true
+    chown "$ALARM_UID:$ALARM_GID" "$ALARM_RUN" "$ROOTFS/home/alarm" "$ROOTFS/home/alarm/.config" "$ROOTFS/home/alarm/.local" "$ROOTFS/home/alarm/.local/share" "$ROOTFS/home/alarm/.local/share/pki" "$ROOTFS/home/alarm/.cache" "$ROOTFS/home/alarm/Downloads" 2>/dev/null || true
+    chmod 700 "$ALARM_RUN" 2>/dev/null || true
+    for s in "$ROOTFS"/run/user/0/wayland-* "$ROOTFS"/run/user/0/pipewire-* "$ROOTFS"/run/user/0/bus "$ROOTFS"/run/user/0/sway-ipc.*.sock "$ROOTFS"/run/user/0/phone.sock; do
+      case "$s" in
+        *.lock) continue ;;
+      esac
+      if [ -S "$s" ]; then
+        s_base=${s##*/}
+        ln -sfn "/run/user/0/$s_base" "$ALARM_RUN/$s_base" 2>/dev/null || true
+        chown -h "$ALARM_UID:$ALARM_GID" "$ALARM_RUN/$s_base" 2>/dev/null || true
+      fi
+    done
+    if [ -S "$ROOTFS/run/user/0/pulse/native" ]; then
+      mkdir -p "$ALARM_RUN/pulse" 2>/dev/null || true
+      chown "$ALARM_UID:$ALARM_GID" "$ALARM_RUN/pulse" 2>/dev/null || true
+      chmod 700 "$ALARM_RUN/pulse" 2>/dev/null || true
+      ln -sfn /run/user/0/pulse/native "$ALARM_RUN/pulse/native" 2>/dev/null || true
+      chown -h "$ALARM_UID:$ALARM_GID" "$ALARM_RUN/pulse/native" 2>/dev/null || true
+    fi
     if [ -x "$ROOTFS/usr/bin/setfacl" ]; then
       "$CHROOT_BIN" "$ROOTFS" /bin/sh -c '
-        auid=$1; agid=$2; appgid=$3
-        d="/var/lib/omalauncher/config"
-        if [ -d "$d" ]; then
-          /usr/bin/setfacl -R -m "u:${auid}:rwX,g:${agid}:rwX" "$d" 2>/dev/null || true
-          find "$d" -type d -exec /usr/bin/setfacl -m "d:u:${auid}:rwX,d:g:${agid}:rwX" {} + 2>/dev/null || true
-          if [ "${appgid:-0}" -gt 0 ] 2>/dev/null; then
-            /usr/bin/setfacl -R -m "u:${appgid}:rwX,g:${appgid}:rwX" "$d" 2>/dev/null || true
-            find "$d" -type d -exec /usr/bin/setfacl -m "d:u:${appgid}:rwX,d:g:${appgid}:rwX" {} + 2>/dev/null || true
-          fi
-        fi
-        for d in /home/alarm/Downloads /home/alarm/.cache /home/alarm/.local/share/pki; do
+        auid=$1
+        for d in /run/user /run/user/0 /run/user/0/pulse; do
+          [ -e "$d" ] && /usr/bin/setfacl -m "u:${auid}:x" "$d" 2>/dev/null || true
+        done
+        [ -d /run/user/0/agent-status-replies ] && /usr/bin/setfacl -m "u:${auid}:rx" /run/user/0/agent-status-replies 2>/dev/null || true
+        for s in /run/user/0/wayland-* /run/user/0/pipewire-* /run/user/0/bus /run/user/0/sway-ipc.*.sock /run/user/0/phone.sock /run/user/0/pulse/native; do
+          case "$s" in *.lock) continue ;; esac
+          [ -S "$s" ] && /usr/bin/setfacl -m "u:${auid}:rw" "$s" 2>/dev/null || true
+        done
+      ' _ "$ALARM_UID" 2>/dev/null || true
+    fi
+    if [ ! -e "$ROOTFS/dev/.omalauncher-uid-fixed-v7" ]; then
+      ensure_chrome_sandbox
+      ensure_root_home_perms
+      for d in "$ROOTFS/home/alarm" "$ROOTFS/home/alarm/.config" "$ROOTFS/home/alarm/.local" "$ROOTFS/home/alarm/.local/share" "$ROOTFS/home/alarm/.local/share/pki" "$ROOTFS/home/alarm/.cache" "$ROOTFS/home/alarm/Downloads"; do
+        [ -e "$d" ] && find "$d" -user 0 -exec chown -h "$ALARM_UID:$ALARM_GID" {} + 2>/dev/null || true
+      done
+      if [ -x "$ROOTFS/usr/bin/setfacl" ]; then
+        "$CHROOT_BIN" "$ROOTFS" /bin/sh -c '
+          auid=$1; agid=$2; appgid=$3
+          d="/var/lib/omalauncher/config"
           if [ -d "$d" ]; then
             /usr/bin/setfacl -R -m "u:${auid}:rwX,g:${agid}:rwX" "$d" 2>/dev/null || true
             find "$d" -type d -exec /usr/bin/setfacl -m "d:u:${auid}:rwX,d:g:${agid}:rwX" {} + 2>/dev/null || true
+            if [ "${appgid:-0}" -gt 0 ] 2>/dev/null; then
+              /usr/bin/setfacl -R -m "u:${appgid}:rwX,g:${appgid}:rwX" "$d" 2>/dev/null || true
+              find "$d" -type d -exec /usr/bin/setfacl -m "d:u:${appgid}:rwX,d:g:${appgid}:rwX" {} + 2>/dev/null || true
+            fi
           fi
-        done
-      ' _ "$ALARM_UID" "$ALARM_GID" "$APP_GID" 2>/dev/null || true
+          for d in /home/alarm/Downloads /home/alarm/.cache /home/alarm/.local/share/pki; do
+            if [ -d "$d" ]; then
+              /usr/bin/setfacl -R -m "u:${auid}:rwX,g:${agid}:rwX" "$d" 2>/dev/null || true
+              find "$d" -type d -exec /usr/bin/setfacl -m "d:u:${auid}:rwX,d:g:${agid}:rwX" {} + 2>/dev/null || true
+            fi
+          done
+        ' _ "$ALARM_UID" "$ALARM_GID" "$APP_GID" 2>/dev/null || true
+      fi
+      : >"$ROOTFS/dev/.omalauncher-uid-fixed-v7" 2>/dev/null || true
     fi
-    : >"$ROOTFS/dev/.omalauncher-uid-fixed-v7" 2>/dev/null || true
+    printf '%s\n' "$ALARM_GROUPS" >"$ALARM_STAMP" 2>/dev/null || true
   fi
 fi
 

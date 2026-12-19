@@ -1,7 +1,6 @@
 package dev.omalauncher.linux
 
 import android.content.Context
-import android.net.LocalServerSocket
 import android.os.FileObserver
 import android.os.ParcelFileDescriptor
 import android.system.Os
@@ -11,6 +10,8 @@ import dev.omalauncher.theme.Style
 import dev.omalauncher.theme.StyleStore
 import dev.omalauncher.wayland.Native
 import java.io.EOFException
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.InputStream
 import androidx.annotation.AnyThread
 import dev.omalauncher.BuildConfig
@@ -81,7 +82,7 @@ class PhoneBridge(
     private val socketFile = File(proot.runtimeDir, "phone.sock")
     private var observer: FileObserver? = null
 
-    @Volatile private var serverPfd: ParcelFileDescriptor? = null
+    @Volatile private var listenFd = -1
 
     @Volatile private var socketStarted = false
 
@@ -127,26 +128,22 @@ class PhoneBridge(
             Log.w(TAG, "listen failed on ${socketFile.path}: ${-fd}")
             return
         }
-        val pfd = ParcelFileDescriptor.adoptFd(fd)
-        serverPfd = pfd
+        listenFd = fd
         runCatching { Os.chmod(socketFile.path, "666".toInt(8)) }
-        val server =
-            runCatching { LocalServerSocket(pfd.fileDescriptor) }.getOrElse { e ->
-                Log.w(TAG, "LocalServerSocket failed on ${socketFile.path}", e)
-                return
-            }
         while (true) {
-            val client =
-                runCatching { server.accept() }.getOrElse { e ->
-                    Log.w(TAG, "accept failed on ${socketFile.path}", e)
-                    return
-                }
+            val cfd = Native.accept(fd)
+            if (cfd < 0) {
+                Log.w(TAG, "accept failed on ${socketFile.path}: ${-cfd}")
+                Thread.sleep(200)
+                continue
+            }
+            val clientPfd = ParcelFileDescriptor.adoptFd(cfd)
             scope.launch(Dispatchers.IO) {
-                client.use { sock ->
+                clientPfd.use { pfd ->
                     runCatching {
-                        sock.soTimeout = 10_000
-                        val peerUid = sock.peerCredentials.uid
-                        val input = sock.inputStream
+                        Native.setSocketTimeout(pfd.fd, 10_000)
+                        val peerUid = Native.peerUid(pfd.fd).takeIf { it >= 0 }
+                        val input = FileInputStream(pfd.fileDescriptor)
                         val lenBytes = readExact(input, 4) ?: return@runCatching
                         val len =
                             (lenBytes[0].toInt() and 0xFF) or
@@ -157,7 +154,7 @@ class PhoneBridge(
                         val raw = readExact(input, len) ?: return@runCatching
                         val args = String(raw, Charsets.UTF_8).removeSuffix("\u0000").split('\u0000')
                         val reply = handleArgs(args, peerUid)
-                        sock.outputStream.apply {
+                        FileOutputStream(pfd.fileDescriptor).apply {
                             write((reply.text + "\n").toByteArray(Charsets.UTF_8))
                             flush()
                         }

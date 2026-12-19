@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <jni.h>
 #include <android/log.h>
 #include <android/native_window.h>
@@ -12,6 +15,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 #if defined(__aarch64__)
@@ -56,6 +60,20 @@ JNIEXPORT jint JNICALL FN(accept)(JNIEnv *env, jclass cls, jint fd) {
     int c;
     do c = accept4(fd, NULL, NULL, SOCK_CLOEXEC); while (c < 0 && errno == EINTR);
     return c < 0 ? -errno : c;
+}
+
+JNIEXPORT jint JNICALL FN(peerUid)(JNIEnv *env, jclass cls, jint fd) {
+    struct ucred cred;
+    socklen_t len = sizeof(cred);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) < 0) return -errno;
+    return (jint) cred.uid;
+}
+
+JNIEXPORT jint JNICALL FN(setSocketTimeout)(JNIEnv *env, jclass cls, jint fd, jint millis) {
+    struct timeval tv = {.tv_sec = millis / 1000, .tv_usec = (millis % 1000) * 1000};
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0) return -errno;
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0) return -errno;
+    return 0;
 }
 
 // Reads into the direct buffer at [off, capacity) and received fds into

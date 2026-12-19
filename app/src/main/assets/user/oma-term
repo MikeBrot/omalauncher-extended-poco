@@ -75,6 +75,8 @@ ALARM_HOME=/home/alarm
 ALARM_RUN="/run/user/$ALARM_UID"
 
 ensure_alarm_user() {
+  prev_alarm_uid=$(id -u alarm 2>/dev/null || true)
+
   mutate_alarm_ids() {
     if getent group alarm >/dev/null 2>&1; then
       cur_gid="$(getent group alarm | cut -d: -f3)"
@@ -151,7 +153,17 @@ esac
 EOF
     touch "$ALARM_HOME/.omarchy-user-bashrc"
   fi
-  chown -R "$ALARM_UID:$ALARM_GID" "$ALARM_HOME"
+  if [ -n "$prev_alarm_uid" ] && [ "$prev_alarm_uid" != "$ALARM_UID" ]; then
+    chown -R "$ALARM_UID:$ALARM_GID" "$ALARM_HOME"
+  else
+    chown "$ALARM_UID:$ALARM_GID" "$ALARM_HOME" "$ALARM_HOME/.config" "$ALARM_HOME/.config/foot" "$ALARM_HOME/.cache" "$ALARM_HOME/.local" "$ALARM_HOME/.local/state" "$ALARM_HOME/.local/share" 2>/dev/null || true
+    for f in "$ALARM_HOME/.bash_profile" "$ALARM_HOME/.bashrc" "$ALARM_HOME/.omarchy-user-bashrc"; do
+      [ -e "$f" ] && chown "$ALARM_UID:$ALARM_GID" "$f" 2>/dev/null || true
+    done
+    for l in "$ALARM_HOME/.local/state/omarchy" "$ALARM_HOME/.local/state/omalauncher" "$ALARM_HOME/.config/foot/foot.ini"; do
+      [ -L "$l" ] && chown -h "$ALARM_UID:$ALARM_GID" "$l" 2>/dev/null || true
+    done
+  fi
   app_uid=$(stat -c '%u' /run/user/0 2>/dev/null || echo 0)
   owner_uid=0
   case "$app_uid" in
@@ -263,41 +275,79 @@ prepare_runtime_dir() {
   fi
 }
 
-ensure_elevated_daemon() {
-  command -v python3 >/dev/null 2>&1 || return 0
-  if [ -S /run/oma-elevate/sock ] && python3 -B -c '
-import socket, struct, json
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.settimeout(0.5)
-s.connect("/run/oma-elevate/sock")
-p = json.dumps({"op": "ping"}).encode()
-s.sendall(struct.pack("<I", len(p)) + p)
-n = struct.unpack("<I", s.recv(4))[0]
-assert json.loads(s.recv(n).decode()).get("ok")
-s.close()
-' >/dev/null 2>&1; then
-    return 0
-  fi
+elevated_daemon_alive() {
+  [ -S /run/oma-elevate/sock ] && [ -r /run/oma-elevate/pid ] || return 1
+  IFS= read -r ep </run/oma-elevate/pid 2>/dev/null || return 1
+  case "$ep" in
+    '' | *[!0-9]*) return 1 ;;
+  esac
+  kill -0 "$ep" 2>/dev/null || return 1
+  grep -qa 'oma-elevated' "/proc/$ep/cmdline" 2>/dev/null
+}
 
+ensure_elevated_daemon() {
+  elevated_daemon_alive && return 0
   if [ -x /usr/local/lib/oma-user/oma-elevated ]; then
     /usr/local/lib/oma-user/oma-elevated --daemon || true
   fi
 }
 
-ensure_alarm_user
-grant_user_acls
-prepare_runtime_dir
-ensure_elevated_daemon
+OMA_TERM_STAMP=/dev/.omalauncher-oma-term-ready
+fast_ready=0
+if [ "$ensure_only" != "1" ] && [ -r "$OMA_TERM_STAMP" ] && [ -d "$ALARM_RUN" ] && [ -f "$ALARM_HOME/.bashrc" ] && elevated_daemon_alive; then
+  IFS= read -r groups_csv <"$OMA_TERM_STAMP" 2>/dev/null || groups_csv=""
+  if [ -n "$groups_csv" ]; then
+    fast_ready=1
+    need_sock_sync=0
+    for s in /run/user/0/wayland-* /run/user/0/pipewire-* /run/user/0/bus /run/user/0/sway-ipc.*.sock /run/user/0/phone.sock; do
+      case "$s" in
+        *.lock) continue ;;
+      esac
+      if [ -S "$s" ]; then
+        s_base=${s##*/}
+        if [ ! -L "$ALARM_RUN/$s_base" ] || [ "$s" -nt "$OMA_TERM_STAMP" ]; then
+          ln -sfn "$s" "$ALARM_RUN/$s_base"
+          command -v setfacl >/dev/null 2>&1 && setfacl -m "u:${ALARM_UID}:rw" "$s" 2>/dev/null || true
+          need_sock_sync=1
+        fi
+      fi
+    done
+    if [ -S /run/user/0/pulse/native ]; then
+      if [ ! -L "$ALARM_RUN/pulse/native" ] || [ /run/user/0/pulse/native -nt "$OMA_TERM_STAMP" ]; then
+        mkdir -p "$ALARM_RUN/pulse"
+        chown "$ALARM_UID:$ALARM_GID" "$ALARM_RUN/pulse"
+        chmod 700 "$ALARM_RUN/pulse"
+        ln -sfn /run/user/0/pulse/native "$ALARM_RUN/pulse/native"
+        if command -v setfacl >/dev/null 2>&1; then
+          setfacl -m "u:${ALARM_UID}:x" /run/user/0/pulse 2>/dev/null || true
+          setfacl -m "u:${ALARM_UID}:rw" /run/user/0/pulse/native 2>/dev/null || true
+        fi
+        need_sock_sync=1
+      fi
+    fi
+    if [ "$need_sock_sync" = "1" ]; then
+      printf '%s\n' "$groups_csv" >"$OMA_TERM_STAMP" 2>/dev/null || true
+    fi
+  fi
+fi
+
+if [ "$fast_ready" != "1" ]; then
+  ensure_alarm_user
+  grant_user_acls
+  prepare_runtime_dir
+  ensure_elevated_daemon
+
+  groups_csv="$ALARM_GID,$(getent group wheel | cut -d: -f3)"
+  inet_gid="$(getent group aid_inet 2>/dev/null | cut -d: -f3 || true)"
+  media_gid="$(getent group aid_media_rw 2>/dev/null | cut -d: -f3 || true)"
+  [ -n "$inet_gid" ] && groups_csv="$groups_csv,$inet_gid"
+  [ -n "$media_gid" ] && groups_csv="$groups_csv,$media_gid"
+  printf '%s\n' "$groups_csv" >"$OMA_TERM_STAMP" 2>/dev/null || true
+fi
 
 if [ "$ensure_only" = "1" ]; then
   exit 0
 fi
-
-groups_csv="$ALARM_GID,$(getent group wheel | cut -d: -f3)"
-inet_gid="$(getent group aid_inet 2>/dev/null | cut -d: -f3 || true)"
-media_gid="$(getent group aid_media_rw 2>/dev/null | cut -d: -f3 || true)"
-[ -n "$inet_gid" ] && groups_csv="$groups_csv,$inet_gid"
-[ -n "$media_gid" ] && groups_csv="$groups_csv,$media_gid"
 
 export HOME="$ALARM_HOME"
 export USER=alarm

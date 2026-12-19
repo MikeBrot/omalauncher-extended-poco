@@ -168,6 +168,30 @@ class OmalauncherScriptTest {
         assertEquals(4, run("battery").code)
     }
 
+    @Test fun fallsBackToInboxWhenSocketIsStale() {
+        val python =
+            runCatching {
+                val p = ProcessBuilder("python3", "--version").start()
+                p.waitFor(5, TimeUnit.SECONDS) && p.exitValue() == 0
+            }.getOrDefault(false)
+        assumeTrue("needs python3", python)
+        val staleSock = File(dir, "phone.sock")
+        val mk =
+            ProcessBuilder(
+                "python3",
+                "-c",
+                "import socket, sys; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.bind(sys.argv[1]); s.close()",
+                staleSock.absolutePath,
+            ).redirectErrorStream(true).start()
+        assertTrue(mk.waitFor(5, TimeUnit.SECONDS))
+        assertEquals(mk.inputStream.bufferedReader().readText(), 0, mk.exitValue())
+        answer = { "ok\n{\"version\":\"1\"}" }
+        val r = run("version")
+        assertEquals(r.err, 0, r.code)
+        assertEquals("{\"version\":\"1\"}\n", r.out)
+        assertEquals(listOf("version"), received)
+    }
+
     @Test fun aRequestNobodyTakesExitsFourSoon() {
         answer = null
         val start = System.nanoTime()
