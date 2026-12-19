@@ -4,6 +4,21 @@ The most important changes in each release. The Play Store notes for a release
 are in `fastlane/metadata/android/en-US/changelogs/<versionCode>.txt`.
 Dates are when the build was uploaded to Play.
 
+## 1.20.0-ext.4 (versionCode 76) – 2026-12-20
+
+- **Chroot mount parsing & SELinux MCS fixes (`enter_chroot.sh`):**
+  - Fixed `IFS` handling across every `/proc/self/mountinfo` reader and `DATA_BINDS` loop so the private mount namespace guard no longer fails with `rootfs entry missing in /proc/self/mountinfo`, restoring all 6 data binds (`/root/.local/share/omarchy`, `/var/lib/omalauncher/config/{widgets,style,home}`, and `/root/.config/omarchy/{themes,backgrounds}`) and self-healing namespaces upgraded from `1.20.0-ext.3`.
+  - Preserved the app's SELinux MCS context on `chroot-state/`, `chroot-err.log`, `ns-holder.info`, and `/var/lib/omalauncher/config` (including `agent`).
+- **Faster terminal & chroot startup (`enter_chroot.sh`, `oma-term`):**
+  - Cached GPU node sync, storage mode reads, `realpath`, and `alarm` runtime socket setup across warm chroot invocations, reducing hot-path chroot startup from ~3.0–3.8 s to ~0.3 s on Pixel 8 Pro.
+  - Added a per-chroot-boot fast path in `oma-term`, replaced the per-open Python `oma-elevated` ping with a direct PID/cmdline check, and stopped running recursive `chown -R` on `/home/alarm` on every terminal open.
+- **Coding agent icon fix (`Proot.kt`, `Agents.kt`, `Runtime.kt`):**
+  - Added managed `/etc/tmpfiles.d/provision.conf` using `:root` so `pacman` updates running `systemd-tmpfiles` never re-chown `/root` back to `uid=0`.
+  - Recovered `/root` host access before reading agents in `AgentStore.load()` without clearing `installed` when `/root` stays unreadable, loaded agents before `provisioner.sync()` in `onLinuxReady()`, and re-synced agents after in-place `updateSystem()`.
+- **`phone.sock` & `omalauncher` CLI fix (`wlbridge.c`, `Native.kt`, `PhoneBridge.kt`, `omalauncher.sh`):**
+  - Replaced `LocalServerSocket` in `PhoneBridge.acceptLoop()` with native `accept`, `SO_PEERCRED`, and socket timeouts in a resilient retry loop.
+  - Updated `omalauncher.sh` to fall back to the `phone/` inbox when `phone.sock` cannot be connected.
+
 ## 1.20.0-ext.3 (versionCode 75) – 2026-12-15
 
 - **Private chroot mount namespace (`enter_chroot.sh`, `Proot.kt`):**
