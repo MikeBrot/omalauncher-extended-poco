@@ -98,7 +98,7 @@ jobs:
       contents: write
     steps:
       - name: Download launcher APK artifact
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: omalauncher-extended-apk
           path: release-files
