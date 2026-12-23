@@ -1079,7 +1079,7 @@ class WidgetEngine(
         listOf(Managed.text(File(proot.home, GUEST_GUIDE), Policy.Owned) { agentGuide(limits) }) +
             listOf("AGENTS.md", "CLAUDE.md").map { Managed.text(File(proot.home, it), Policy.Seeded) { agentGuideCopy(limits) } } +
             AGENT_GLOBAL_FILES.map { Managed.text(File(proot.home, it), Policy.Seeded) { AGENT_GLOBAL_POINTER } } +
-            listOf("owl-check", "owl-send").map { bin ->
+            listOf("owl-check", "owl-send", "oma-github-backup").map { bin ->
                 Managed.asset(context, "$bin.sh", File(proot.rootfs, "usr/local/bin/$bin"), Policy.Owned, executable = true)
             }
 

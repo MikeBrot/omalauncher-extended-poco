@@ -167,7 +167,7 @@ class LauncherUpdates(
 
     internal companion object {
         const val TAG = "LauncherUpdates"
-        const val RELEASES = "https://api.github.com/repos/TRESPSSR/omalauncher-extended/releases?per_page=15"
+        const val RELEASES = "https://api.github.com/repos/MikeBrot/omalauncher-extended-poco/releases?per_page=15"
         const val CHECK_EVERY = 60 * 60_000L
         private const val MIN_APK_BYTES = 1_000_000L
         private const val MAX_APK_BYTES = 256L * 1024 * 1024

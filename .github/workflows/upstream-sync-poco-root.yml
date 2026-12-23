@@ -1,0 +1,210 @@
+name: Upstream Sync & Build Root Extended APK (Poco X3 NFC)
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: 'Optional upstream tag or branch (default: latest SimonSchubert/omalauncher release)'
+        required: false
+        default: ''
+      force_build:
+        description: 'Build & release even if already on latest upstream tag'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: upstream-sync-poco-root
+  cancel-in-progress: false
+
+jobs:
+  sync-upstream:
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.sync.outputs.should_release }}
+      release_tag: ${{ steps.sync.outputs.release_tag }}
+      upstream_tag: ${{ steps.sync.outputs.upstream_tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ksu
+
+      - name: Fetch upstream SimonSchubert/omalauncher and merge into ksu
+        id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.upstream_ref }}
+          FORCE_BUILD: ${{ inputs.force_build }}
+        run: |
+          set -euo pipefail
+          git config user.name "omalauncher-sync-bot"
+          git config user.email "actions@users.noreply.github.com"
+
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream https://github.com/SimonSchubert/omalauncher.git
+          git fetch upstream --tags
+
+          if [ -n "$INPUT_REF" ]; then
+            UPSTREAM_TAG="$INPUT_REF"
+          else
+            UPSTREAM_TAG=$(gh api repos/SimonSchubert/omalauncher/releases/latest --jq '.tag_name')
+          fi
+          UPSTREAM_VER="${UPSTREAM_TAG#v}"
+          echo "Latest upstream release: $UPSTREAM_TAG ($UPSTREAM_VER)"
+
+          CURRENT_VER=$(sed -n 's/^ *versionName = "\(.*\)"/\1/p' app/build.gradle.kts | head -n1)
+          CURRENT_BASE="${CURRENT_VER%%-ext.*}"
+          CURRENT_EXT="0"
+          if [[ "$CURRENT_VER" == *"-ext."* ]]; then
+            CURRENT_EXT="${CURRENT_VER##*-ext.}"
+          fi
+          CURRENT_CODE=$(sed -n 's/^ *versionCode = \([0-9][0-9]*\)/\1/p' app/build.gradle.kts | head -n1)
+
+          echo "Current Extended version: $CURRENT_VER (base=$CURRENT_BASE ext=$CURRENT_EXT code=$CURRENT_CODE)"
+
+          if [ "$CURRENT_BASE" = "$UPSTREAM_VER" ] && [ "$FORCE_BUILD" != "true" ]; then
+            echo "Already synced to upstream $UPSTREAM_TAG."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Ensure LauncherUpdates.kt points to this fork so Poco X3 NFC auto-updates via root pm install
+          UPDATES_FILE="app/src/ksu/kotlin/dev/omalauncher/LauncherUpdates.kt"
+          if [ -f "$UPDATES_FILE" ]; then
+            sed -i "s|repos/[^/]*/[^/]*/releases|repos/${GITHUB_REPOSITORY}/releases|g" "$UPDATES_FILE"
+          fi
+
+          SYNC_BRANCH="sync/upstream-${UPSTREAM_VER}"
+          git checkout -B "$SYNC_BRANCH"
+
+          if ! git merge --no-edit "$UPSTREAM_TAG"; then
+            echo "Merge conflict detected while merging $UPSTREAM_TAG into ksu."
+            git merge --abort || true
+            git checkout -B "$SYNC_BRANCH"
+            # Open an issue so conflicts can be resolved cleanly without breaking ksu
+            gh issue create \
+              --title "Upstream sync conflict: SimonSchubert/omalauncher ${UPSTREAM_TAG}" \
+              --body "Automatic merge of \`${UPSTREAM_TAG}\` into \`ksu\` encountered conflicts. Please run \`./sync-upstream-poco.sh ${UPSTREAM_TAG}\` locally, resolve conflicts, and push to \`ksu\`." || true
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$CURRENT_BASE" = "$UPSTREAM_VER" ]; then
+            NEW_EXT=$((CURRENT_EXT + 1))
+          else
+            NEW_EXT=1
+          fi
+          NEW_VER="${UPSTREAM_VER}-ext.${NEW_EXT}"
+          NEW_CODE=$((CURRENT_CODE + 1))
+          NEW_TAG="v${NEW_VER}"
+
+          sed -i "s/versionCode = ${CURRENT_CODE}/versionCode = ${NEW_CODE}/" app/build.gradle.kts
+          sed -i "s/versionName = \"${CURRENT_VER}\"/versionName = \"${NEW_VER}\"/" app/build.gradle.kts
+
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(sync): merge upstream ${UPSTREAM_TAG} -> ${NEW_VER} (versionCode ${NEW_CODE})"
+          fi
+
+          git checkout ksu
+          git merge --ff-only "$SYNC_BRANCH"
+          git push origin ksu
+
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${NEW_TAG}" >> "$GITHUB_OUTPUT"
+          echo "upstream_tag=${UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
+
+  build-and-release:
+    needs: [sync-upstream]
+    if: needs.sync-upstream.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ksu
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      - uses: actions/cache@v6
+        id: proot
+        with:
+          path: app/src/main/jniLibs/arm64-v8a
+          key: proot-${{ runner.os }}-${{ hashFiles('scripts/fetch-proot.sh', 'patches/proot/**') }}
+
+      - name: Fetch proot fallback & install NDK
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq libarchive-tools
+          ndk=$(sed -n 's/^NDK_VERSION=//p' scripts/fetch-proot.sh)
+          [ -d "$ANDROID_HOME/ndk/$ndk" ] || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$ndk" >/dev/null
+          if [ "${{ steps.proot.outputs.cache-hit }}" != "true" ]; then
+            scripts/fetch-proot.sh
+          fi
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            build/zig
+            ~/.cache/zig
+          key: ghostty-vt-${{ runner.os }}-${{ hashFiles('scripts/fetch-ghostty-vt.sh') }}
+
+      - name: Build libghostty-vt
+        run: scripts/fetch-ghostty-vt.sh
+
+      - uses: actions/cache@v6
+        id: sherpa
+        with:
+          path: app/libs
+          key: sherpa-onnx-${{ runner.os }}-${{ hashFiles('scripts/fetch-sherpa.sh') }}
+
+      - name: Build sherpa-onnx
+        if: steps.sherpa.outputs.cache-hit != 'true'
+        run: |
+          cmake=$(sed -n 's/^CMAKE_VERSION=//p' scripts/fetch-sherpa.sh)
+          [ -d "$ANDROID_HOME/cmake/$cmake" ] || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "cmake;$cmake" >/dev/null
+          JAVA_HOME=$JAVA_HOME_17_X64 scripts/fetch-sherpa.sh
+
+      - name: Configure release keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/upload.jks"
+            cat > keystore.properties <<EOF
+          storeFile=$RUNNER_TEMP/upload.jks
+          storePassword=$KEYSTORE_PASSWORD
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEY_PASSWORD
+          EOF
+          fi
+
+      - name: Test and build Root KSU APK (Poco X3 NFC / Adreno 618 Turnip + KernelSU)
+        run: ./gradlew :owl:test :app:testKsuDebugUnitTest :app:assembleKsuRelease
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.sync-upstream.outputs.release_tag }}
+          UPSTREAM_TAG: ${{ needs.sync-upstream.outputs.upstream_tag }}
+        run: |
+          cp app/build/outputs/apk/ksu/release/app-ksu-release.apk omalauncher-extended.apk
+          sha256sum omalauncher-extended.apk > SHA256SUMS
+          gh release create "$RELEASE_TAG" \
+            omalauncher-extended.apk SHA256SUMS \
+            --title "Omalauncher Extended Root ${RELEASE_TAG} (Poco X3 NFC / Upstream ${UPSTREAM_TAG})" \
+            --notes "Automatischer Root-Extended-Build auf Basis von SimonSchubert/omalauncher ${UPSTREAM_TAG}. Unterstützt KernelSU private Mount-Namespace Chroot, Adreno 618 Turnip/KGSL GPU-Beschleunigung (Poco X3 NFC) und stilles In-App Root-Update." \
+            || gh release upload "$RELEASE_TAG" omalauncher-extended.apk SHA256SUMS --clobber

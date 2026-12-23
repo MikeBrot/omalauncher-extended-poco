@@ -1,0 +1,366 @@
+app "gemini notebook" {
+  meta {
+    owl: 18
+    description: "Gemini Notebook, Notizen und eigenes privates GitHub-Backup direkt im Omalauncher."
+    version: "1.0"
+    license: "MIT"
+    category: "productivity"
+  }
+
+  requires {
+    pacman: ["git", "github-cli", "python"]
+  }
+
+  title: "Gemini Notebook"
+  icon: """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+    <defs>
+      <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="#0B1220"/>
+        <stop offset="100%" stop-color="#172554"/>
+      </linearGradient>
+      <linearGradient id="spark" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="#38BDF8"/>
+        <stop offset="50%" stop-color="#818CF8"/>
+        <stop offset="100%" stop-color="#C084FC"/>
+      </linearGradient>
+    </defs>
+    <rect width="256" height="256" rx="56" fill="url(#bg)"/>
+    <rect x="44" y="38" width="144" height="180" rx="20" fill="#111C34" stroke="#38BDF8" stroke-width="6"/>
+    <line x1="72" y1="84" x2="160" y2="84" stroke="#94A3B8" stroke-width="8" stroke-linecap="round"/>
+    <line x1="72" y1="116" x2="148" y2="116" stroke="#64748B" stroke-width="8" stroke-linecap="round"/>
+    <line x1="72" y1="148" x2="132" y2="148" stroke="#64748B" stroke-width="8" stroke-linecap="round"/>
+    <path d="M188 122 C192 152 208 168 238 172 C208 176 192 192 188 222 C184 192 168 176 138 172 C168 168 184 152 188 122 Z" fill="url(#spark)"/>
+  </svg>"""
+
+  source statusRaw = cmd("oma-github-backup status 2>/dev/null || echo '{\"repo\":\"MikeBrot/omalauncher-backup\",\"ghAuthed\":false,\"lastBackup\":\"\",\"noteCount\":0,\"notebookCount\":0}'") every 15s
+  source notesRaw = cmd("oma-github-backup notes-json 2>/dev/null || echo '[]'") every 10s
+  source notebooksRaw = cmd("oma-github-backup notebooks-json 2>/dev/null || echo '[]'") every 15s
+
+  state tab = "notes"
+  state quickNotes = [] persist
+  state lastOut = ""
+  state statusMsg = "Bereit"
+
+  let info = statusRaw != null ? parseJson(statusRaw) : null
+  let fileNotes = notesRaw != null ? (parseJson(notesRaw) ?? []) : []
+  let notebooks = notebooksRaw != null ? (parseJson(notebooksRaw) ?? []) : []
+  let repoName = info != null && info.repo != null ? info.repo : "MikeBrot/omalauncher-backup"
+  let ghAuthed = info != null && info.ghAuthed == true
+  let ghUser = info != null && info.ghUser != null && info.ghUser != "" ? info.ghUser : "nicht verbunden"
+  let lastBackup = info != null && info.lastBackup != null && info.lastBackup != "" ? info.lastBackup : "noch kein Backup"
+  let noteTotal = (info != null && info.noteCount != null ? info.noteCount : 0) + len(quickNotes)
+  let nbTotal = info != null && info.notebookCount != null ? info.notebookCount : 0
+
+  on lastOut {
+    if value != null && value != "" {
+      statusMsg = value
+      refresh()
+    }
+  }
+
+  component TabBtn(id, label) {
+    Column {
+      weight: 1
+      height: 46
+      gap: 4
+      align: center
+      justify: center
+      onTap: { tab = id }
+      Text { text: label; style: small; color: tab == id ? accent : muted; bold: tab == id; align: center; maxLines: 1 }
+      Box {
+        width: 44
+        height: 3
+        radius: 2
+        background: tab == id ? accent : transparent
+      }
+    }
+  }
+
+  Column {
+    fill: true
+    gap: 0
+    padding: [10, 12]
+
+    Row {
+      gap: 10
+      align: center
+      padding: [2, 2, 8, 2]
+      Column {
+        weight: 1
+        gap: 2
+        Text { text: "${noteTotal} Notizen · ${nbTotal} Notebooks"; style: body; bold: true; maxLines: 1 }
+        Text { text: "Backup: ${lastBackup}"; style: small; color: ghAuthed ? green : muted; maxLines: 1 }
+      }
+      Button {
+        text: "Backup"
+        color: accent
+        onTap: {
+          statusMsg = "Starte GitHub Backup..."
+          lastOut = run("oma-github-backup backup")
+        }
+      }
+    }
+
+    Row {
+      fill: width
+      gap: 0
+      TabBtn { id: "notes"; label: "Notizen" }
+      TabBtn { id: "notebook"; label: "Notebook" }
+      TabBtn { id: "backup"; label: "GitHub Backup" }
+    }
+    Box { fill: width; height: 1; background: alpha(muted, 0.25) }
+
+    if tab == "notes" {
+      Column {
+        scroll: true
+        weight: 1
+        fill: width
+        gap: 10
+        padding: [10, 0, 20, 0]
+
+        Input {
+          placeholder: "Neue Notiz schreiben & Enter..."
+          clear: true
+          onSubmit: {
+            if value != "" {
+              quickNotes = ([value] + quickNotes).take(40)
+              statusMsg = "Notiz gespeichert"
+              lastOut = run("oma-github-backup note-add \"${replace(replace(value, "\\", "\\\\"), "\"", "\\\"")}\"")
+            }
+          }
+        }
+
+        Row {
+          gap: 8
+          Button {
+            text: "Google Notizen"
+            color: yellow
+            weight: 1
+            onTap: {
+              if len(quickNotes) > 0 {
+                copy(quickNotes[0])
+              }
+              androidApp("com.google.android.keep")
+            }
+          }
+          Button {
+            text: "An Keep teilen"
+            color: blue
+            weight: 1
+            onTap: {
+              let body = len(quickNotes) > 0 ? join(quickNotes, "\n- ") : "Gemini Notebook Notizen"
+              share(body)
+            }
+          }
+        }
+
+        if len(quickNotes) > 0 {
+          Text { text: "Schnellnotizen (Tippen = kopieren, Lang = löschen)"; style: small; color: muted }
+          for n, i in quickNotes {
+            Box {
+              fill: width
+              padding: [10, 12]
+              radius: 12 * corners
+              background: alpha(surface, 0.65)
+              border: 1
+              borderColor: alpha(muted, 0.2)
+              onTap: {
+                copy(n)
+                statusMsg = "Notiz kopiert"
+                notify("Gemini Notebook", "Notiz in Zwischenablage kopiert")
+              }
+              onLongPress: {
+                quickNotes = quickNotes.take(i) + quickNotes.drop(i + 1)
+                statusMsg = "Schnellnotiz entfernt"
+              }
+              Text { text: n; style: body }
+            }
+          }
+        }
+
+        if len(fileNotes) > 0 {
+          Text { text: "Markdown-Notizen (~/Notebook/Notizen)"; style: small; color: muted }
+          for fn in fileNotes {
+            Box {
+              fill: width
+              padding: [10, 12]
+              radius: 12 * corners
+              background: alpha(surface, 0.5)
+              border: 1
+              borderColor: alpha(accent, 0.25)
+              onTap: {
+                copy(fn.body ?? fn.title)
+                statusMsg = "Kopiert: ${fn.title}"
+                notify("Notiz kopiert", fn.title)
+              }
+              Column {
+                gap: 3
+                Row {
+                  justify: spaceBetween
+                  Text { text: fn.title; style: body; bold: true; weight: 1; maxLines: 1 }
+                  Text { text: fn.updated; style: small; color: muted }
+                }
+                if fn.preview != null && fn.preview != "" {
+                  Text { text: fn.preview; style: small; color: muted; maxLines: 2 }
+                }
+              }
+            }
+          }
+        }
+
+        if len(quickNotes) == 0 && len(fileNotes) == 0 {
+          Text { text: "Noch keine Notizen vorhanden. Tippe oben eine Notiz ein."; style: small; color: muted }
+        }
+      }
+    }
+
+    if tab == "notebook" {
+      Column {
+        scroll: true
+        weight: 1
+        fill: width
+        gap: 10
+        padding: [10, 0, 20, 0]
+
+        Input {
+          placeholder: "Neues Gemini Notebook anlegen..."
+          clear: true
+          onSubmit: {
+            if value != "" {
+              statusMsg = "Erstelle Notebook ${value}..."
+              lastOut = run("oma-github-backup notebook-new \"${replace(replace(value, "\\", "\\\\"), "\"", "\\\"")}\"")
+            }
+          }
+        }
+
+        Row {
+          gap: 8
+          Button {
+            text: "Gemini App"
+            color: accent
+            weight: 1
+            onTap: androidApp("com.google.android.apps.bard")
+          }
+          Button {
+            text: "NotebookLM"
+            color: green
+            weight: 1
+            onTap: androidApp("com.google.android.apps.labs.language.tailwind")
+          }
+        }
+
+        Row {
+          gap: 8
+          Button {
+            text: "Gemini Agent"
+            color: blue
+            weight: 1
+            onTap: ask("Hilf mir bei meinen Gemini Notebooks und Notizen in ~/Notebook.")
+          }
+          Button {
+            text: "Notebook Ordner"
+            color: muted
+            weight: 1
+            onTap: terminal("cd ~/Notebook && ls -la; exec bash", "Gemini Notebook")
+          }
+        }
+
+        Text { text: "Deine Notebooks in ~/Notebook"; style: small; color: muted }
+        if len(notebooks) > 0 {
+          for nb in notebooks {
+            Box {
+              fill: width
+              padding: [10, 12]
+              radius: 12 * corners
+              background: alpha(surface, 0.55)
+              border: 1
+              borderColor: alpha(muted, 0.25)
+              onTap: {
+                if nb.kind == "dir" {
+                  terminal("cd \"${nb.path}\" && ls -la; exec bash", nb.name)
+                } else {
+                  terminal("omarchy-edit \"${nb.path}\"", nb.name)
+                }
+              }
+              Row {
+                justify: spaceBetween
+                align: center
+                Text { text: "${nb.kind == "dir" ? "[Ordner] " : ""}${nb.name}"; style: body; weight: 1; maxLines: 1 }
+                Text { text: nb.updated; style: small; color: muted }
+              }
+            }
+          }
+        } else {
+          Text { text: "Keine Notebooks gefunden. Oben Namen eingeben zum Erstellen."; style: small; color: muted }
+        }
+      }
+    }
+
+    if tab == "backup" {
+      Column {
+        scroll: true
+        weight: 1
+        fill: width
+        gap: 10
+        padding: [10, 0, 20, 0]
+
+        Box {
+          fill: width
+          padding: 14
+          radius: 14 * corners
+          background: alpha(surface, 0.6)
+          border: 1
+          borderColor: ghAuthed ? green : yellow
+          Column {
+            gap: 6
+            Text { text: "Privates GitHub Backup"; style: body; bold: true }
+            Text { text: "Repository: ${repoName}"; style: small; color: accent }
+            Text { text: "GitHub Login: ${ghAuthed ? "Verbunden (${ghUser})" : "Nicht angemeldet"}"; style: small; color: ghAuthed ? green : yellow }
+            Text { text: "Letztes Backup: ${lastBackup}"; style: small; color: muted }
+            Text { text: "Status: ${statusMsg}"; style: small; color: foreground }
+          }
+        }
+
+        Row {
+          gap: 8
+          Button {
+            text: "Backup pushen"
+            color: green
+            weight: 1
+            onTap: {
+              statusMsg = "Synchronisiere Notebooks, Notizen & Widgets auf GitHub..."
+              lastOut = run("oma-github-backup backup")
+            }
+          }
+          Button {
+            text: "Wiederherstellen"
+            color: blue
+            weight: 1
+            onTap: {
+              statusMsg = "Lade Backup von GitHub..."
+              lastOut = run("oma-github-backup restore")
+            }
+          }
+        }
+
+        Row {
+          gap: 8
+          Button {
+            text: "GitHub Login"
+            color: accent
+            weight: 1
+            onTap: terminal("gh auth status || gh auth login; exec bash", "GitHub Backup Login")
+          }
+          Button {
+            text: "Auf GitHub öffnen"
+            color: muted
+            weight: 1
+            onTap: url("https://github.com/${repoName}")
+          }
+        }
+
+        Text { text: "Sichert ~/Notebook, ~/Notebook/Notizen, alle eigenen .owl Widgets sowie style.toml und layout.toml in dein privates GitHub-Repository."; style: small; color: muted }
+      }
+    }
+  }
+}
